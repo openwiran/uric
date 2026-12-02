@@ -11,6 +11,10 @@ Endpoints (all JSON)::
     POST   /api/nodes/{id}/reset            RIC initiated E2 Reset
     POST   /api/nodes/{id}/query            RIC Service Query
     POST   /api/nodes/{id}/remove           RIC initiated E2 Removal
+    POST   /api/nodes/{id}/control          ad-hoc E2SM-RC control (typed RAN parameter tree, see below)
+    POST   /api/nodes/{id}/control/preview  encode/decode the same request without sending it
+    GET    /api/rc/templates[?plmn=&sst=&sd=&min=&max=&dedicated=&nci=]
+                                            example control requests (typed trees)
     GET    /api/ues[?node=id]               UE registry
     GET    /api/ues/{key}                   one UE
     GET    /api/subscriptions               active subscriptions
@@ -23,6 +27,16 @@ Endpoints (all JSON)::
     GET    /api/events/history              recent platform events
     GET    /api/events                      live event stream (text/event-stream);
                                             a ``latency`` event (compact rollup) every 5 s
+
+Control request body (``POST /api/nodes/{id}/control[/preview]``)::
+
+    {"ran_function_id"?: int, "ue": "gNB-UEID:7" | 7, "style": 2, "action": 6,
+     "params": {typed tree, see uric.codec.rc.params_from_json},
+     "decision"?: "accept" | "reject", "ack"?: true, "strict"?: false}
+
+The control endpoints answer 403 when the RIC runs with ``http.allow_control``
+false (``--no-dashboard-control``); ``GET /api/ric`` reports it as
+``dashboard_control``. The API has no authentication.
 """
 
 from __future__ import annotations
@@ -36,8 +50,11 @@ import time
 import urllib.parse
 from typing import Any, Optional
 
-from ..codec.asn import to_jsonable
-from ..core.ric import NearRTRIC, RICError
+from ..codec import rc as R
+from ..codec.asn import CodecError, to_jsonable
+from ..codec.e2sm import describe_ueid, ue_key
+from ..core.ric import ControlError, E2Timeout, NearRTRIC, RICError
+from ..core.model import E2Node
 from ..xapp.manager import XAppManager
 
 log = logging.getLogger("uric.api")
@@ -47,16 +64,18 @@ DASHBOARD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__f
 #: period of the ``latency`` SSE event
 LATENCY_EVENT_PERIOD = 5.0
 
-_REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 404: "Not Found",
+_REASONS = {200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
             405: "Method Not Allowed", 409: "Conflict", 500: "Internal Server Error",
             502: "Bad Gateway", 504: "Gateway Timeout"}
 
 
 class HTTPError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, **extra: Any):
         super().__init__(message)
         self.status = status
         self.message = message
+        #: additional fields of the JSON error body (e.g. ``path``)
+        self.extra = extra
 
 
 class Request:
@@ -83,8 +102,10 @@ def _dumps(obj: Any) -> bytes:
 
 class APIServer:
     def __init__(self, ric: NearRTRIC, xapps: XAppManager, host: str = "0.0.0.0", port: int = 8080,
-                 static_dir: str = DASHBOARD_DIR):
+                 static_dir: str = DASHBOARD_DIR, allow_control: bool = True):
         self.ric, self.xapps = ric, xapps
+        #: ad-hoc RIC control from the dashboard / REST API (no authentication!)
+        self.allow_control = allow_control
         self.host, self.port = host, port
         self.static_dir = os.path.abspath(static_dir)
         self.server: Optional[asyncio.base_events.Server] = None
@@ -199,7 +220,7 @@ class APIServer:
                 return status, "application/json", _dumps(res), None
             return self._static(req)
         except HTTPError as exc:
-            return exc.status, "application/json", _dumps({"error": exc.message}), None
+            return exc.status, "application/json", _dumps({"error": exc.message, **exc.extra}), None
         except RICError as exc:
             return 502, "application/json", _dumps({"error": str(exc)}), None
         except Exception as exc:
@@ -234,7 +255,11 @@ class APIServer:
             info = ric.info()
             info["xapps"] = len([x for x in self.xapps.xapps.values() if x.state == "running"])
             info["time"] = time.time()
+            info["dashboard_control"] = self.allow_control
             return info
+
+        if head == "rc" and len(parts) == 2 and parts[1] == "templates" and m == "GET":
+            return self._templates(req.query)
 
         if head == "nodes":
             if len(parts) == 1 and m == "GET":
@@ -242,6 +267,15 @@ class APIServer:
             node = ric.nodes.get(parts[1])
             if node is None:
                 raise HTTPError(404, f"unknown E2 node {parts[1]}")
+            if len(parts) >= 3 and parts[2] == "control":
+                if parts[3:] not in ([], ["preview"]):
+                    raise HTTPError(404, "not found")
+                if m != "POST":
+                    raise HTTPError(405, "method not allowed")
+                if not self.allow_control:
+                    raise HTTPError(403, "control from the dashboard is disabled on this RIC "
+                                         "(http.allow_control / --no-dashboard-control)")
+                return await self._control(node, req.json(), preview=len(parts) == 4)
             if len(parts) == 2 and m == "GET":
                 d = node.to_dict(len(ric.ues_of(node.id)))
                 d["ues"] = [u.to_dict() for u in ric.ues_of(node.id)]
@@ -323,3 +357,115 @@ class APIServer:
             return list(ric.events.history)[-int(req.query.get("limit", 200)):]
 
         raise HTTPError(404, "not found")
+
+    # ------------------------------------------------------------------ RC control
+
+    def _templates(self, q: dict) -> dict:
+        def num(name: str, default: Optional[int]) -> Optional[int]:
+            v = q.get(name)
+            if v in (None, ""):
+                return default
+            try:
+                return int(v, 0)
+            except ValueError:
+                raise HTTPError(400, f"{name} must be an integer") from None
+        try:
+            return R.control_templates(q.get("plmn") or self.ric.config.plmn, num("sst", 1), num("sd", 1),
+                                       num("min", 10), num("max", 100), num("dedicated", 5), num("nci", 1))
+        except (ValueError, KeyError, CodecError, OverflowError) as exc:
+            raise HTTPError(400, f"invalid template input: {exc}") from None
+
+    def _build_control(self, node: E2Node, body: Any) -> dict:
+        """Validate a control request body and encode it (no I/O)."""
+        if not isinstance(body, dict):
+            raise HTTPError(400, "body must be a JSON object")
+
+        def int_field(name: str, required: bool = True) -> Optional[int]:
+            v = body.get(name)
+            if v is None and not required:
+                return None
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise HTTPError(400, f"{name} must be an integer")
+            return v
+
+        fid = int_field("ran_function_id", required=False)
+        if fid is None:
+            rcs = [f for f in node.ran_functions.values() if f.service_model == "RC"]
+            if len(rcs) != 1:
+                raise HTTPError(400, f"E2 node {node.id} has {'no' if not rcs else len(rcs)} E2SM-RC RAN "
+                                     f"functions{'' if not rcs else ': give ran_function_id'}")
+            f = rcs[0]
+        else:
+            f = node.ran_functions.get(fid)
+            if f is None or f.service_model != "RC":
+                raise HTTPError(400, f"RAN function {fid} of {node.id} is not an E2SM-RC function")
+        style, action = int_field("style"), int_field("action")
+        caps = f.capabilities or {}
+        adef = next((a for s in caps.get("control_styles") or [] if s.get("type") == style
+                     for a in s.get("actions") or [] if a.get("id") == action), None)
+        if adef is None:
+            raise HTTPError(400, f"control style {style} / action {action} is not advertised by "
+                                 f"{node.id} (RAN function {f.id})")
+        decision = body.get("decision") or None
+        if decision not in (None, "accept", "reject"):
+            raise HTTPError(400, "decision must be \"accept\" or \"reject\"")
+        for flag in ("ack", "strict"):
+            if not isinstance(body.get(flag, flag == "ack"), bool):
+                raise HTTPError(400, f"{flag} must be true or false")
+        try:
+            params = R.params_from_json(body.get("params"))
+        except R.ParamError as exc:
+            raise HTTPError(400, f"invalid params: {exc}", path=exc.path) from None
+        if not params:
+            raise HTTPError(400, "invalid params: at least one RAN parameter is required", path="")
+        warnings = R.check_params(params, adef.get("params") or [])
+        if warnings and body.get("strict", False):
+            raise HTTPError(400, f"params do not match the action definition: {warnings[0]}",
+                            path=warnings[0].split(":", 1)[0], warnings=warnings)
+        ue = body.get("ue")
+        if ue is None or isinstance(ue, bool) or not isinstance(ue, (str, int)):
+            raise HTTPError(400, "ue must be a UE key (string) or an integer UE ID")
+        try:
+            ueid = self.ric.resolve_ue(node.id, ue)
+        except RICError as exc:
+            raise HTTPError(400, str(exc)) from None
+        try:
+            header = R.control_header(ueid, style, action, decision)
+            message = R.control_message(params)
+            hdr = R.decode_control_header(header)
+            msg = R.decode_control_message(message)
+        except CodecError as exc:
+            raise HTTPError(400, f"cannot encode the control request: {exc}") from None
+        return {
+            "node_id": node.id, "ran_function_id": f.id, "style": style, "action": action,
+            "action_name": adef.get("name"), "ack": body.get("ack", True), "ue_key": ue_key(ueid),
+            "header_hex": header.hex(), "message_hex": message.hex(),
+            "header_len": len(header), "message_len": len(message),
+            "header": {"format": hdr["format"], "ue_id": describe_ueid(hdr["ue_id"]), "style": hdr["style"],
+                       "action": hdr["action"], "decision": hdr["decision"]},
+            "message": {"format": msg["format"], "params": R.params_to_json(msg["params"])},
+            "warnings": warnings, "_header": header, "_message": message}
+
+    async def _control(self, node: E2Node, body: Any, preview: bool) -> dict:
+        out = self._build_control(node, body)
+        header, message = out.pop("_header"), out.pop("_message")
+        if preview:
+            out["sent"] = False
+            return out
+        t0 = time.perf_counter()
+        try:
+            res = await self.ric.control(node.id, out["ran_function_id"], header, message, ack=out["ack"],
+                                         owner="dashboard")
+        except E2Timeout:
+            raise HTTPError(502, f"no RIC Control Acknowledge/Failure from {node.id} within "
+                                 f"{self.ric.config.procedure_timeout:g} s") from None
+        except ControlError as exc:
+            raise HTTPError(400, str(exc)) from None
+        except RICError as exc:
+            raise HTTPError(502, str(exc)) from None
+        out.update(res.to_dict())
+        out["sent"] = True
+        out["elapsed_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        o = res.decoded_outcome
+        out["outcome_params"] = R.params_to_json(o["params"]) if isinstance(o, dict) and "params" in o else None
+        return out

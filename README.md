@@ -63,7 +63,8 @@ uric-sim --nodes 3 --ues 4    # or: python -m uric.sim ...
 
 ```
 uric [--config FILE] [--e2-host H] [--e2-port P] [--transport auto|sctp|tcp|both]
-     [--plmn 00101] [--ric-id 1] [--http-host H] [--http-port 8080|-1] [--xapp-port 4560|-1]
+     [--plmn 00101] [--ric-id 1] [--http-host H] [--http-port 8080|-1] [--no-dashboard-control]
+     [--xapp-port 4560|-1]
      [--xapp SPEC ...] [--list-xapps] [--latency | --no-latency] [--latency-log FILE]
      [--log-level INFO]
 ```
@@ -88,10 +89,69 @@ The dashboard is plain HTML, CSS and JS under `uric/dashboard/`. It loads nothin
   * **RC:** event trigger styles, UE identification parameters, call process types, control styles with actions and **RAN parameter trees**, and report, insert and policy styles
 
   The node page also shows node KPIs with sparklines, the node's UEs and its subscriptions, plus E2 Service Query, Reset and Removal buttons.
+  Each RC control action of a connected node has a **Send control…** button that opens the [control panel](#ad-hoc-rc-control).
 * **UEs:** identity, serving node and cell, and the latest KPM metrics (with trends) and RC parameters
 * **Subscriptions:** every RIC subscription, with its owner xApp, style, state and indication count. Each one has a delete button.
 * **xApps:** the embedded and remote xApps, with their configuration and live status. Embedded xApps can be started and stopped, and remote ones disconnected. New xApps cannot be loaded from the dashboard: install them as packages, or name them on the command line or in the configuration file.
 * **Events:** the live platform event log
+
+## Ad-hoc RC control
+
+For debugging, testbed bring-up and demos, the dashboard can send an E2SM-RC **RIC Control Request** (control header
+and message format 1) to any control style/action a node advertised:
+
+1. Open an E2 node, expand a control action under *RC → Control styles* and click **Send control…**.
+2. The form is generated from the action's RAN parameter tree. STRUCTUREs are fieldsets, LISTs have *add item* /
+   *remove* buttons, and every ELEMENT has an *include* checkbox, a value type, a value, and a *key* flag. Only
+   included ELEMENTs are sent, because a control may carry a subset of the parameters. A STRUCTURE is sent when one of
+   its descendants is included. RAN function definitions give the ID, name and shape of each parameter, but **not the
+   value type of an ELEMENT**, so pick it yourself: `int`, `real`, `bool`, `string` (PrintableString), `octets` (hex)
+   or `bits` (value + number of bits).
+3. Pick a UE of the node, or type a raw integer UE ID (resolved like `xAppBase`: on this node first, then on every node,
+   falling back to `gNB-DU-UEID`). You can also clear *request ack*, set a control decision, and turn on *strict*.
+4. **Preview** encodes the request without sending it and shows the APER hex and the decoded header and message.
+   **Send** asks for confirmation, then shows the acknowledgement or failure, the cause, the decoded outcome and the
+   round-trip time. **Copy as JSON** and **Copy as curl** copy the REST request.
+
+For *Slice-level PRB quota* (style 2 / action 6) and *Handover* (style 3 / action 1), **Fill example** pre-fills the
+tree with values built by the codec (`slice_prb_quota_params`, `handover_params`, served by `GET /api/rc/templates`).
+The form is kept across refreshes and remembered per (node, style, action) in the browser.
+
+Dashboard controls use the requestor ID of owner `dashboard`. They show up as `control` events with
+`owner=dashboard` on the Events page, and as *untriggered* controls (no trace) in the latency statistics.
+
+The REST API takes a **typed JSON** RAN parameter tree, `uric.codec.rc.params_from_json` converts it, and
+`params_to_json` converts back:
+
+```json
+{"ue": "gNB-UEID:7", "style": 2, "action": 6, "ack": true,
+ "params": {
+   "1": {"list": [
+     {"2": {"structure": {
+       "3": {"structure": {"5": {"list": [{"6": {"structure": {
+         "7": {"type": "octets", "value": "00f110", "key": true},
+         "8": {"structure": {"9": {"type": "octets", "value": "01"}}}}}}]}}},
+       "11": {"type": "int", "value": 10},
+       "12": {"type": "int", "value": 50}}}}]}}}
+```
+
+* Keys are decimal RAN parameter IDs (1…4294967295). `{"structure": {...}}` is a STRUCTURE, and `{"list": [{...}, ...]}`
+  is a LIST whose items are structures.
+* Elements are `{"type", "value"}`, plus `"nbits"` for `bits` and an optional `"key": true`. `int` also accepts a
+  decimal string, for values beyond JavaScript's 2^53. `octets` is a hex string (spaces, `:` and `0x` are ignored).
+* Errors are answered with HTTP 400 and the path of the faulty node, for example
+  `{"error": "invalid params: 1[0].2.11: expected int", "path": "1[0].2.11"}`.
+* IDs or shapes that are not in the node's action definition are returned as `warnings`, and the control is sent
+  anyway, because many nodes advertise incomplete trees. With `"strict": true` they are refused with a 400 instead.
+* Decoding drops the ELEMENT key flags, so decoded trees (in previews and results) never contain `"key"`.
+* Other body fields: `ran_function_id` (default: the node's only RC function), `decision` (`"accept"` / `"reject"`),
+  `ack` (default `true`) and `strict` (default `false`).
+
+> **Warning.** The HTTP API has no authentication. While dashboard control is enabled (the default), **anyone who can
+> reach the HTTP port can send RIC Control Requests to your E2 nodes**. Bind the API to a trusted interface
+> (`--http-host 127.0.0.1`), or disable the feature with `"http": {"allow_control": false}` or `--no-dashboard-control`.
+> The control endpoints then return 403, `GET /api/ric` reports `"dashboard_control": false`, and the dashboard hides
+> the button.
 
 ## Writing an xApp
 
@@ -229,6 +289,9 @@ How uric differs from the OSC framework:
 | `GET /api/nodes` | E2 nodes |
 | `GET /api/nodes/{id}` | one node with its decoded capabilities, UEs and subscriptions |
 | `POST /api/nodes/{id}/query`, `/reset`, `/remove` | E2 Service Query, Reset, Removal |
+| `POST /api/nodes/{id}/control` | send an E2SM-RC control (typed parameter tree, see [Ad-hoc RC control](#ad-hoc-rc-control)). Returns the result, the hex and decoded header and message, and `elapsed_ms`. 403 when control is disabled |
+| `POST /api/nodes/{id}/control/preview` | same body: encode and decode the request without sending it |
+| `GET /api/rc/templates[?plmn=&sst=&sd=&min=&max=&dedicated=&nci=]` | example control trees for style 2/action 6 and style 3/action 1 |
 | `GET /api/ues[?node=]`, `GET /api/ues/{key}` | UE registry |
 | `GET /api/subscriptions`, `DELETE /api/subscriptions/{node}/{req}-{inst}` | subscriptions |
 | `GET /api/xapps` | xApps (installed, configured and remote) |

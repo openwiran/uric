@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from .asn import to_jsonable
 from .e2ap import bytes_to_plmn, plmn_to_bytes
@@ -86,6 +86,34 @@ def ue_key(ueid) -> str:
         return key
     except Exception:
         return f"ue:{abs(hash(repr(ueid))) & 0xFFFFFFFF:x}"
+
+
+def resolve_ueid(ue: Any, node_id: str | None,
+                 registry: Callable[[], Iterable[tuple[str, str, Any]]]) -> tuple:
+    """Turn a user supplied UE identifier into a UEID CHOICE.
+
+    ``ue`` is a UEID CHOICE tuple (returned as is), a UE registry key such as
+    ``"gNB-UEID:7"``, or an integer matched against the numeric part of the
+    keys, on ``node_id`` first and then on every node; an unknown integer falls
+    back to ``gNB-DU-UEID`` (as in the OSC framework). ``registry()`` returns
+    ``(key, node_id, ueid)`` triples and is only called when needed.
+    Raises ``ValueError`` for an unknown key or an invalid identifier.
+    """
+    if isinstance(ue, tuple):
+        return ue
+    if isinstance(ue, str):
+        for key, _, ueid in registry():
+            if key == ue:
+                return ueid
+        raise ValueError(f"unknown UE {ue!r}")
+    if isinstance(ue, int):
+        ues = list(registry())
+        for scope in ([u for u in ues if u[1] == node_id], ues):
+            for key, _, ueid in scope:
+                if key.rsplit(":", 1)[-1] == str(ue):
+                    return ueid
+        return gnb_du_ueid(ue)
+    raise ValueError(f"invalid UE identifier {ue!r}")
 
 
 def describe_ueid(ueid) -> dict:

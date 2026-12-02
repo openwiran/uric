@@ -165,6 +165,115 @@ class TestEndToEnd(unittest.IsolatedAsyncioTestCase):
         st, page = await http(p, "GET", "/api/nope")
         self.assertEqual(st, 404)
 
+    async def test_rest_control(self):
+        await self.mgr.start(self.mgr.load("uric.xapps.kpm_monitor_xapp", config={"period_ms": 100}).name)
+        self.assertTrue(await wait_for(lambda: len(self.ric.ues) == 6))
+        p, nid, sim = self.api.port, "gnb_00101_a00", self.nodes[0]
+        ue = self.ric.ues_of(nid)[0]
+        events = []
+        self.ric.events.on("control", lambda name, data: events.append(data))
+        st, tpl = await http(p, "GET", "/api/rc/templates?plmn=00101&sst=1&max=42&min=7&dedicated=3")
+        self.assertEqual(st, 200)
+        params = tpl["2/6"]["params"]
+        body = {"ue": ue.key, "style": 2, "action": 6, "params": params}
+
+        # preview: encoded and decoded, nothing sent
+        before = len(sim.controls)
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control/preview", body)
+        self.assertEqual(st, 200, r)
+        self.assertFalse(r["sent"])
+        self.assertEqual(r["message"]["params"], params)
+        self.assertEqual(r["header"]["style"], 2)
+        self.assertEqual(r["ue_key"], ue.key)
+        self.assertEqual(len(bytes.fromhex(r["message_hex"])), r["message_len"])
+        self.assertEqual(r["warnings"], [])
+        await asyncio.sleep(0.2)
+        self.assertEqual(len(sim.controls), before)
+
+        # send
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", body)
+        self.assertEqual(st, 200, r)
+        self.assertTrue(r["success"] and r["sent"])
+        self.assertIsNone(r["cause"])
+        self.assertGreater(r["elapsed_ms"], 0)
+        self.assertEqual(r["outcome_params"], {"1": {"type": "int", "value": 1}})
+        last = sim.controls[-1]
+        self.assertEqual((last["style"], last["action"], last["ue"]), (2, 6, ue.key))
+        self.assertEqual(last["params"], R.slice_prb_quota_params(
+            [{"sst": 1, "sd": 1, "min": 7, "max": 42, "dedicated": 3}], "00101"))
+        self.assertEqual(sim.slice_quota[1]["max"], 42)
+        self.assertTrue(await wait_for(lambda: events))
+        self.assertEqual((events[-1]["owner"], events[-1]["success"]), ("dashboard", True))
+        self.assertIn("control", [e["event"] for e in self.ric.events.history])
+        snap = self.ric.latency.snapshot(xapp="dashboard")
+        self.assertEqual(snap["counters"]["controls_untriggered"], 1)
+
+        # errors
+        st, r = await http(p, "POST", "/api/nodes/nope/control", body)
+        self.assertEqual(st, 404)
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, style=1, action=1))
+        self.assertEqual(st, 400)
+        self.assertIn("not advertised", r["error"])
+        bad = json.loads(json.dumps(params))
+        bad["1"]["list"][0]["2"]["structure"]["11"] = {"type": "int", "value": "ten"}
+        for path in ("control", "control/preview"):
+            st, r = await http(p, "POST", f"/api/nodes/{nid}/{path}", dict(body, params=bad))
+            self.assertEqual((st, r["path"]), (400, "1[0].2.11"), r)
+            self.assertIn("1[0].2.11: expected int", r["error"])
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, ue="gNB-UEID:999999"))
+        self.assertEqual(st, 400)
+        self.assertIn("unknown UE", r["error"])
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, ue=None))
+        self.assertEqual(st, 400)
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, decision="maybe"))
+        self.assertEqual(st, 400)
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, params={}))
+        self.assertEqual(st, 400)
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control", dict(body, ran_function_id=2))
+        self.assertEqual(st, 400)  # the KPM function
+        # IDs outside the advertised definition: a warning, or a 400 when strict
+        extra = dict(params, **{"99": {"type": "int", "value": 1}})
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control/preview", dict(body, params=extra))
+        self.assertEqual((st, r["warnings"]), (200, ["99: RAN parameter 99 is not in the action definition"]))
+        st, r = await http(p, "POST", f"/api/nodes/{nid}/control/preview", dict(body, params=extra, strict=True))
+        self.assertEqual((st, r["path"]), (400, "99"))
+        st, r = await http(p, "GET", f"/api/nodes/{nid}/control")
+        self.assertEqual(st, 405)
+        st, info = await http(p, "GET", "/api/ric")
+        self.assertTrue(info["dashboard_control"])
+
+    async def test_rest_control_handover_raw_ue(self):
+        await self.mgr.start(self.mgr.load("uric.xapps.kpm_monitor_xapp", config={"period_ms": 100}).name)
+        self.assertTrue(await wait_for(lambda: len(self.ric.ues) == 6))
+        nid, sim = "gnb_00101_a00", self.nodes[0]
+        ue = self.ric.ues_of(nid)[0]
+        raw = int(ue.key.rsplit(":", 1)[1])
+        simue = next(u for u in sim.ues if u.amf_id == raw)
+        target = next(c for c in sim.cells if c is not simue.cell)
+        st, tpl = await http(self.api.port, "GET", f"/api/rc/templates?nci={target.nci}")
+        st, r = await http(self.api.port, "POST", f"/api/nodes/{nid}/control",
+                           {"ue": raw, "style": 3, "action": 1, "params": tpl["3/1"]["params"],
+                            "decision": "accept", "ack": True})
+        self.assertEqual(st, 200, r)
+        self.assertTrue(r["success"], r)
+        self.assertEqual(r["header"]["decision"], "accept")
+        self.assertEqual((sim.controls[-1]["style"], sim.controls[-1]["ue"]), (3, ue.key))
+        self.assertIs(simue.cell, target)
+
+    async def test_rest_control_disabled(self):
+        api = APIServer(self.ric, self.mgr, "127.0.0.1", 0, allow_control=False)
+        await api.start()
+        try:
+            st, info = await http(api.port, "GET", "/api/ric")
+            self.assertFalse(info["dashboard_control"])
+            body = {"ue": 1, "style": 2, "action": 6, "params": {"1": {"type": "int", "value": 1}}}
+            for path in ("control", "control/preview"):
+                st, r = await http(api.port, "POST", f"/api/nodes/gnb_00101_a00/{path}", body)
+                self.assertEqual(st, 403)
+            self.assertEqual(self.nodes[0].controls, [])
+        finally:
+            await api.stop()
+
     async def test_reset_and_disconnect(self):
         await self.mgr.start(self.mgr.load("uric.xapps.kpm_monitor_xapp", config={"period_ms": 100}).name)
         self.assertTrue(await wait_for(lambda: len(self.ric.ues) == 6))

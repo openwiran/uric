@@ -27,10 +27,11 @@ class RICApp:
 
     def __init__(self, config: RICConfig, http_host: str = "0.0.0.0", http_port: int = 8080,
                  xapps: Optional[list[dict]] = None, xapp_host: str = "0.0.0.0",
-                 xapp_port: int = DEFAULT_XAPP_PORT):
+                 xapp_port: int = DEFAULT_XAPP_PORT, allow_control: bool = True):
         self.ric = NearRTRIC(config)
         self.manager = XAppManager(self.ric)
-        self.api = APIServer(self.ric, self.manager, http_host, http_port) if http_port >= 0 else None
+        self.api = APIServer(self.ric, self.manager, http_host, http_port,
+                             allow_control=allow_control) if http_port >= 0 else None
         self.northbound = NorthboundServer(self.ric, self.manager, xapp_host, xapp_port) if xapp_port >= 0 else None
         self.xapp_specs = xapps or []
 
@@ -72,6 +73,8 @@ def parse_args(argv=None):
     p.add_argument("--ric-id", type=int, default=None, help="20-bit RIC ID (default 1)")
     p.add_argument("--http-host", default=None)
     p.add_argument("--http-port", type=int, default=None, help="dashboard/API port (default 8080, -1 disables)")
+    p.add_argument("--no-dashboard-control", action="store_true",
+                   help="disable ad-hoc RIC control from the dashboard / REST API (http.allow_control)")
     p.add_argument("--xapp-port", type=int, default=None,
                    help=f"xApp interface port for standalone xApps (default {DEFAULT_XAPP_PORT}, -1 disables)")
     p.add_argument("--xapp", action="append", default=[], metavar="SPEC",
@@ -117,7 +120,8 @@ def build(args) -> tuple[RICApp, str]:
                  args.http_port if args.http_port is not None else http.get("port", 8080), xapps,
                  cfg.get("xapp_interface", {}).get("host", "0.0.0.0"),
                  args.xapp_port if args.xapp_port is not None else cfg.get("xapp_interface", {}).get(
-                     "port", DEFAULT_XAPP_PORT))
+                     "port", DEFAULT_XAPP_PORT),
+                 allow_control=not args.no_dashboard_control and bool(http.get("allow_control", True)))
     return app, args.log_level or cfg.get("log_level", "INFO")
 
 
