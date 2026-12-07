@@ -26,6 +26,7 @@ class KPMMonitor(xAppBase):
 
     def __init__(self, config, period_ms, granul_period_ms, ric_address):
         super().__init__(config, ric_address)
+        print(self.config)
         self.report_period = period_ms or int(self.config.get("period_ms", 1000))
         self.granul_period = granul_period_ms or int(self.config.get("granul_period_ms", self.report_period))
         self.node_metrics = self.config.get("node_metrics")      # None = all metrics of style 1
@@ -35,6 +36,7 @@ class KPMMonitor(xAppBase):
         self.node_kpis = {}   # e2_node_id -> {metric: value}
         self.ue_kpis = {}     # ue key -> {metric: value}
         self.indications = 0
+        print(self.report_period)
 
     # ------------------------------------------------------------------ callbacks
 
@@ -117,6 +119,7 @@ class KPMMonitor(xAppBase):
     @xAppBase.start_function
     def start(self, poll_period_s=None):
         poll_period = poll_period_s or float(self.config.get("poll_period_s", 1.0))
+        print(poll_period)
         while self.running:
             try:
                 e2_nodes = {n["id"]: n for n in self.get_e2_nodes()}
