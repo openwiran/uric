@@ -308,9 +308,6 @@ table.lat td.bar-cell { width: 22%; min-width: 70px; }
 button.ctl-mini { padding: 1px 8px; font-size: 12px; }
 .ctl-panel .bad { border-color: var(--err) !important; background: var(--err-soft); }
 .ctl-panel input.bad, .ctl-panel select.bad { outline: 1px solid var(--err); }
-.ctl-fillnote { margin: 0 12px 8px; }
-.ctl-extra { margin: 0 12px 8px; font-size: 13px; }
-.ctl-extra textarea { margin-top: 6px; min-height: 90px; }
 .ctl-errors { margin: 0 12px 8px; padding: 8px 10px; border-radius: 8px; background: var(--err-soft); color: var(--err); font-size: 12.5px; }
 .ctl-actions { padding: 4px 12px 10px; }
 .ctl-result:empty { display: none; }

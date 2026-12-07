@@ -753,72 +753,28 @@
     const st = ctlCollect(d.definition.params, node.st, path, errs);
     return st ? { structure: st } : null;
   }
-  // typed tree (API format) -> form model. Nodes that do not fit the definition (unknown ID, or a
-  // different STRUCTURE / LIST / ELEMENT shape) are returned as [{path, node, why}]
-  const typedKind = (t) => (t.structure ? "STRUCTURE" : t.list ? "LIST" : "ELEMENT");
-  const modelKind = (n) => (n.st ? "STRUCTURE" : n.items ? "LIST" : "ELEMENT");
-  function ctlApply(defs, map, typed, path, missed) {
-    path = path || [];
-    missed = missed || [];
+  // typed tree (API format) -> form model; returns the number of nodes that did not fit the definition
+  function ctlApply(defs, map, typed) {
+    let missed = 0;
     for (const [id, t] of Object.entries(typed || {})) {
-      const p = [...path, id];
       const d = (defs || []).find((x) => String(x.id) === id);
       const node = d && map[d.id];
-      if (!node) { missed.push({ path: p, node: t, why: "not in the node's definition" }); continue; }
-      if (t.structure && node.st) ctlApply(d.definition.params, node.st, t.structure, p, missed);
+      if (!node) { missed++; continue; }
+      if (t.structure && node.st) missed += ctlApply(d.definition.params, node.st, t.structure);
       else if (t.list && node.items) {
         node.items = t.list.map(() => ctlModel(d.definition.params, null));
-        t.list.forEach((it, i) => ctlApply(d.definition.params, node.items[i], it, [...p, i], missed));
+        t.list.forEach((it, i) => { missed += ctlApply(d.definition.params, node.items[i], it); });
       } else if (node.el && "type" in t) {
         Object.assign(node.el, { inc: true, type: t.type || "int", value: t.value == null ? "" : String(t.value),
           nbits: t.nbits == null ? "" : String(t.nbits), key: !!t.key });
-      } else {
-        missed.push({ path: p, node: t, why: `the node advertises ${d.name || id} as ${modelKind(node)}, the example has a ${typedKind(t)}` });
-      }
+      } else missed++;
     }
     return missed;
-  }
-  // put a typed node at ``path`` (IDs and list indices) inside a typed tree, creating the parents
-  function ctlPlace(tree, path, node) {
-    let cur = tree;
-    for (let i = 0; i < path.length; i++) {
-      const s = path[i], nx = path[i + 1];
-      if (i === path.length - 1) { cur[s] = node; return; }
-      if (typeof nx === "number") {
-        const l = cur[s] || (cur[s] = { list: [] });
-        while (l.list.length <= nx) l.list.push({});
-        cur = l.list[nx];
-        i++;
-      } else {
-        cur = (cur[s] || (cur[s] = { structure: {} })).structure;
-      }
-    }
-  }
-  // merge typed tree ``extra`` into ``base`` (in place)
-  function ctlMerge(base, extra, path, errs) {
-    for (const [id, t] of Object.entries(extra)) {
-      const p = [...path, id], b = base[id];
-      if (!t || typeof t !== "object") { errs.push({ path: "extra", msg: `${pathStr(p)}: expected an object` }); continue; }
-      if (b === undefined) base[id] = t;
-      else if (b.structure && t.structure) ctlMerge(b.structure, t.structure, p, errs);
-      else if (b.list && Array.isArray(t.list)) {
-        t.list.forEach((it, i) => {
-          if (!it || !Object.keys(it).length) return;
-          if (b.list[i]) ctlMerge(b.list[i], it, [...p, i], errs); else b.list[i] = it;
-        });
-      } else errs.push({ path: "extra", msg: `${pathStr(p)} is set both in the form and in the extra parameters` });
-    }
   }
 
   function ctlBody(c, errs) {
     const f = c.form;
     const params = ctlCollect(c.defs, f.params, [], errs) || {};
-    if (String(f.extra || "").trim()) {
-      let extra = null;
-      try { extra = JSON.parse(f.extra); } catch (e) { errs.push({ path: "extra", msg: `invalid JSON (${e.message})` }); }
-      if (extra !== null && (typeof extra !== "object" || Array.isArray(extra))) errs.push({ path: "extra", msg: "expected an object {id: node}" });
-      else if (extra) ctlMerge(params, extra, [], errs);
-    }
     if (!Object.keys(params).length && !errs.length) errs.push({ path: [], msg: "include at least one RAN parameter" });
     let ue = f.ue;
     if (ue === "__raw__") {
@@ -858,7 +814,7 @@
     const c = { key, node: nodeId, fid, style, action, name: a.name, styleName: s.name, defs: a.params || [] };
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem(ctlStoreKey(c)) || "null"); } catch (e) { saved = null; }
-    c.form = { ue: "", rawUe: "", decision: "", ack: true, strict: false, extra: "" };
+    c.form = { ue: "", rawUe: "", decision: "", ack: true, strict: false };
     if (saved && typeof saved === "object") for (const k of Object.keys(c.form)) if (k in saved) c.form[k] = saved[k];
     try { c.form.params = ctlModel(c.defs, saved && saved.params); } catch (e) { c.form.params = ctlModel(c.defs, null); }
     if (!c.form.ue) {
@@ -894,11 +850,6 @@
       </div>
       <div class="muted ctl-help">RAN function definitions give no value type: pick one for each included ELEMENT. Only ticked ELEMENTs are sent.</div>
       <div class="ctl-tree">${ctlTreeHtml(c.defs, f.params, [])}</div>
-      <div class="ctl-warn ctl-fillnote" hidden></div>
-      <details class="ctl-extra" ${String(f.extra || "").trim() ? "open" : ""}><summary>Parameters outside the node's definition
-          <span class="muted">(typed JSON, merged into the request; the RIC answers with warnings)</span></summary>
-        <textarea data-f="extra" rows="6" spellcheck="false" aria-label="Parameters outside the node's definition, typed JSON"
-          placeholder='{"99": {"type": "int", "value": 1}}'>${esc(f.extra || "")}</textarea></details>
       <div class="ctl-errors" role="alert" hidden></div>
       <div class="btns ctl-actions">
         <button type="button" data-ctl="preview" title="Encode and decode without sending">Preview</button>
@@ -963,31 +914,14 @@
     });
   }
 
-  function ctlSetExtra(c, text) {
-    c.form.extra = text;
-    const ta = c.el.querySelector('textarea[data-f="extra"]');
-    ta.value = text;
-    if (text) ta.closest("details").open = true;
-  }
-  function ctlFillNote(c, missed) {
-    const note = c.el.querySelector(".ctl-fillnote");
-    note.hidden = !missed.length;
-    note.innerHTML = missed.length ? `<b>The example does not fully match this node's definition of the action.</b>
-      These parts were moved to <i>Parameters outside the node's definition</i> and are sent as they are
-      (the RIC answers with warnings; check "strict" to refuse them):
-      ${missed.map((m) => `<div><span class="mono">${esc(pathStr(m.path))}</span>: ${esc(m.why)}</div>`).join("")}` : "";
-  }
-
   function ctlShowErrors(c, errs) {
     c.el.querySelectorAll(".bad").forEach((x) => x.classList.remove("bad"));
     const box = c.el.querySelector(".ctl-errors");
     box.hidden = !errs.length;
-    const label = (p) => (p === "ue" ? "UE" : p === "extra" ? "Parameters outside the definition" : esc(pathStr(p) || "params"));
-    box.innerHTML = errs.map((e) => `<div>${label(e.path)}: ${esc(e.msg)}</div>`).join("");
+    box.innerHTML = errs.map((e) => `<div>${e.path === "ue" ? "UE" : esc(pathStr(e.path) || "params")}: ${esc(e.msg)}</div>`).join("");
     for (const e of errs) {
       let el = null;
       if (e.path === "ue") el = c.el.querySelector(c.form.ue === "__raw__" ? '[data-f="rawUe"]' : 'select[data-f="ue"]');
-      else if (e.path === "extra") el = c.el.querySelector('textarea[data-f="extra"]');
       else if (e.path.length) {
         const k = JSON.stringify(e.path);
         el = [...c.el.querySelectorAll("[data-pp]")].find((x) => x.dataset.pp === k);
@@ -1055,8 +989,6 @@
     }
     if (what === "clear") {
       c.form.params = ctlModel(c.defs, null);
-      ctlSetExtra(c, "");
-      ctlFillNote(c, []);
       ctlRedrawTree(c);
       ctlShowErrors(c, []);
       c.el.querySelector(".ctl-result").innerHTML = "";
@@ -1076,17 +1008,11 @@
         const t = (await api(`rc/templates?plmn=${encodeURIComponent((state.ric && state.ric.plmn) || "")}&nci=${nci}`))[`${c.style}/${c.action}`];
         c.form.params = ctlModel(c.defs, null);
         const missed = ctlApply(c.defs, c.form.params, t.params);
-        // parts of the example that the node's (often incomplete) definition cannot hold are kept as
-        // extra typed JSON: they are still sent, and the RIC reports them as warnings
-        const extra = {};
-        for (const m of missed) ctlPlace(extra, m.path, m.node);
-        ctlSetExtra(c, missed.length ? JSON.stringify(extra, null, 2) : "");
-        ctlFillNote(c, missed);
         ctlRedrawTree(c);
         ctlShowErrors(c, []);
         ctlSave(c);
         toast(`Example filled (${Object.entries(t.inputs).map(([k, v]) => `${k}=${v}`).join(", ")})` +
-          (missed.length ? ` – ${missed.length} part(s) do not match this node's definition, see the panel` : ""));
+          (missed ? ` – ${missed} parameter(s) not in this node's definition were skipped` : ""), !!missed);
       } catch (e) { toast(e.message, true); }
       return;
     }
