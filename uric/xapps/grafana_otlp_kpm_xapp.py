@@ -1,252 +1,580 @@
-"""Grafana Cloud KPM exporter.
+#!/usr/bin/env python3
+"""Export uRIC KPM reports to Grafana Cloud through the OTLP/HTTP SDK.
 
-For every E2 node it subscribes to
+The xApp subscribes to every supported node-level (report style 1) and
+UE-level (report style 4) KPM metric on each connected E2 node. Each latest
+reading is exposed as an OpenTelemetry observable gauge. It does not issue
+RIC control requests.
 
-* E2SM-KPM report style 1: node level measurements,
-* E2SM-KPM report style 4: UE level measurements,
+Dependencies (in addition to uRIC):
+    opentelemetry-api
+    opentelemetry-sdk
+    opentelemetry-exporter-otlp-proto-http
 
-and exports the latest value of every measurement as an OpenTelemetry gauge to
-an OTLP/HTTP endpoint, typically the Grafana Cloud OTLP gateway. Each KPM
-metric becomes a gauge (``DRB.UEThpDl`` is ``kpm.drb.uethpdl``, shown as
-``kpm_drb_uethpdl`` in Grafana) whose attributes are ``e2_node_id``, ``ue_id`` (UE level only) and the
-KPM labels, if any (``DRB.UEThpDl[sliceID=1]`` gives ``sliceID="1"``).
+Example:
+    python grafana_otlp_kpm_xapp.py --ric 127.0.0.1:4560 \
+        --endpoint https://otlp-gateway-prod-eu-central-0.grafana.net/otlp \
+        --instance-id YOUR_GRAFANA_INSTANCE_ID --token YOUR_GRAFANA_TOKEN
 
-Besides uric, the only dependency is the OpenTelemetry SDK::
-
-    pip install opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
-
-Every setting can be given in the configuration file or on the command line
-(which wins, with dashes instead of underscores: ``--instance-id``)::
-
-    endpoint            OTLP endpoint, e.g. https://otlp-gateway-prod-eu-west-2.grafana.net/otlp
-    instance_id         Grafana Cloud instance ID (Basic auth user name)
-    token               Grafana Cloud access token, with the metrics:write scope
-    service_name        OpenTelemetry service.name resource attribute (default "uric")
-    export_interval_ms  OTLP export period (default: the reporting period)
-    export_timeout_ms   OTLP export timeout (default 10000)
-    metric_prefix       Prefix of the gauge names (default "kpm")
-    period_ms           KPM reporting period (default 1000)
-    granul_period_ms    KPM granularity period (default: the reporting period)
-    poll_period_s       E2 node / UE discovery period (default 1.0)
-    node_metrics        Style 1 metrics, config file only (default: all supported)
-    ue_metrics          Style 4 metrics, config file only (default: all supported)
-
-``endpoint`` and the credentials fall back to the standard
-``OTEL_EXPORTER_OTLP_*`` environment variables read by the SDK. The xApp runs
-inside the RIC or standalone::
-
-    python -m uric.xapps.grafana_otlp_kpm_xapp --ric 127.0.0.1:4560 \\
-        --endpoint https://otlp-gateway-prod-eu-west-2.grafana.net/otlp \\
-        --instance-id 123456 --token glc_...
+The OTLP exporter appends /v1/metrics to a Grafana Cloud /otlp base endpoint.
 """
+
+from __future__ import annotations
 
 import argparse
 import base64
+import json
+import math
+import os
 import re
 import signal
 import threading
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any, Optional
 
+from opentelemetry.exporter.otlp.proto.http import Compression
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.metrics import Observation
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
-from opentelemetry.sdk.resources import SERVICE_NAME, Resource
+from opentelemetry.sdk.resources import Resource
 
-from uric.xapp import RICError, xAppBase
-
-# KPM report style 4 needs a UE matching condition: this one matches every UE.
-MATCH_ALL_UES = [{"testCondInfo": {"testType": ("ul-rSRP", "true"), "testExpr": "lessthan",
-                                   "testValue": ("valueInt", 1000)}}]
-
-LABELLED_METRIC = re.compile(r"(?P<name>[^\[]+)\[(?P<labels>.*)\]$")
-INVALID_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.\-/]")
+from uric.xapp import xAppBase
 
 
-def split_metric(metric_name):
-    """``"DRB.UEThpDl[sliceID=1]"`` -> ``("DRB.UEThpDl", {"sliceID": "1"})``."""
-    match = LABELLED_METRIC.match(metric_name)
-    if match is None:
-        return metric_name, {}
-    labels = (label.partition("=") for label in match["labels"].split(","))
-    return match["name"], {key: value for key, _, value in labels}
+DEFAULT_ENDPOINT = "https://otlp-gateway-prod-eu-central-0.grafana.net/otlp"
+DEFAULT_SERVICE_NAME = "uric-kpm-exporter"
+DEFAULTS: dict[str, Any] = {
+    "endpoint": DEFAULT_ENDPOINT,
+    "protocol": "http/protobuf",
+    "instance_id": "",
+    "token": "",
+    "service_name": DEFAULT_SERVICE_NAME,
+    "service_instance_id": "",
+    "service_namespace": "uric",
+    "deployment_environment": "",
+    "export_interval_ms": 1_000,
+    "export_timeout_s": 10,
+    "period_ms": 1_000,
+    "granul_period_ms": 1_000,
+    "discovery_interval_s": 5,
+    "sample_ttl_s": 120,
+    "metric_prefix": "oran_kpm",
+    "compression": "gzip",
+    "ca_cert": "",
+    "client_cert": "",
+    "client_key": "",
+    "headers": {},
+    "resource_attributes": {},
+    "metric_names": None,
+}
+
+_STYLE_4_MATCH_ALL_CONDITION = [
+    {
+        "testCondInfo": {
+            "testType": ("ul-rSRP", "true"),
+            "testExpr": "lessthan",
+            "testValue": ("valueInt", 1000),
+        }
+    }
+]
 
 
-class GrafanaOTLPKPMExporter(xAppBase):
-    name = "grafana-otlp-kpm"
-    version = "1.0.0"
-    description = "Exports node and UE level KPM metrics to Grafana Cloud over OTLP/HTTP"
+def _read_json_config(config: Any) -> dict[str, Any]:
+    """Accept the dict passed by uRIC or a JSON file path for standalone use."""
+    if config is None or config == "":
+        return {}
+    if isinstance(config, Mapping):
+        return dict(config)
+    if isinstance(config, (str, os.PathLike)):
+        with open(config, "r", encoding="utf-8") as config_file:
+            value = json.load(config_file)
+        if not isinstance(value, dict):
+            raise ValueError("The xApp configuration file must contain a JSON object")
+        return value
+    raise TypeError("xApp configuration must be a mapping or a JSON file path")
 
-    def __init__(self, config, ric_address=None, **options):
-        super().__init__(config, ric_address)
-        self.config.update({k: v for k, v in options.items() if v is not None})
-        self.report_period = int(self.config.get("period_ms", 1000))
-        self.granul_period = int(self.config.get("granul_period_ms", self.report_period))
-        self.node_metrics = self.config.get("node_metrics")      # None = all metrics of style 1
-        self.ue_metrics = self.config.get("ue_metrics")          # None = all metrics of style 4
-        self.metric_prefix = self.config.get("metric_prefix", "kpm")
-        self.nodes = {}       # e2_node_id -> {"subscriptions": [...], "errors": [...]}
-        self.gauges = {}      # gauge name -> observable gauge
-        self.series = {}      # (gauge name, attributes) -> latest value
-        self.lock = threading.Lock()   # self.series is read by the OpenTelemetry export thread
-        self.indications = 0
-        self.meter_provider = self.create_meter_provider()
-        self.meter = self.meter_provider.get_meter(self.xapp_name, self.version)
 
-    # ------------------------------------------------------------------ OpenTelemetry
+def _environment_defaults() -> dict[str, Any]:
+    """Read standard OTLP environment variables plus Grafana Cloud credentials."""
+    env: dict[str, Any] = {}
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or os.getenv(
+        "OTEL_EXPORTER_OTLP_ENDPOINT"
+    )
+    if endpoint:
+        env["endpoint"] = endpoint
+    if os.getenv("OTEL_EXPORTER_OTLP_PROTOCOL"):
+        env["protocol"] = os.environ["OTEL_EXPORTER_OTLP_PROTOCOL"]
+    if os.getenv("OTEL_SERVICE_NAME"):
+        env["service_name"] = os.environ["OTEL_SERVICE_NAME"]
+    interval = os.getenv("OTEL_METRIC_EXPORT_INTERVAL")
+    if interval:
+        env["export_interval_ms"] = int(interval)
+    timeout = os.getenv("OTEL_EXPORTER_OTLP_METRICS_TIMEOUT") or os.getenv(
+        "OTEL_EXPORTER_OTLP_TIMEOUT"
+    )
+    if timeout:
+        env["export_timeout_s"] = int(timeout)
+    if os.getenv("GRAFANA_CLOUD_INSTANCE_ID"):
+        env["instance_id"] = os.environ["GRAFANA_CLOUD_INSTANCE_ID"]
+    token = os.getenv("GRAFANA_CLOUD_TOKEN") or os.getenv("OTEL_EXPORTER_OTLP_TOKEN")
+    if token:
+        env["token"] = token
+    header_string = os.getenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS") or os.getenv(
+        "OTEL_EXPORTER_OTLP_HEADERS"
+    )
+    if header_string:
+        env["headers"] = _parse_header_string(header_string)
+    compression = os.getenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION") or os.getenv(
+        "OTEL_EXPORTER_OTLP_COMPRESSION"
+    )
+    if compression:
+        env["compression"] = compression
+    return env
 
-    def create_meter_provider(self):
-        endpoint = self.config.get("endpoint")
-        if endpoint and not endpoint.rstrip("/").endswith("/v1/metrics"):
-            endpoint = endpoint.rstrip("/") + "/v1/metrics"   # the SDK adds it to env endpoints only
-        headers = None
-        instance_id, token = self.config.get("instance_id"), self.config.get("token")
-        if instance_id and token:
-            credentials = base64.b64encode(f"{instance_id}:{token}".encode()).decode()
-            headers = {"Authorization": f"Basic {credentials}"}
-        elif instance_id or token:
-            self.log.warning("Grafana Cloud needs both instance_id and token: ignoring the credentials")
-        timeout_ms = int(self.config.get("export_timeout_ms", 10000))
-        exporter = OTLPMetricExporter(endpoint=endpoint, headers=headers, timeout=timeout_ms / 1000)
+
+def _parse_header_string(value: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in value.split(","):
+        if not item.strip():
+            continue
+        key, separator, header_value = item.partition("=")
+        if not separator or not key.strip():
+            raise ValueError("Headers must use comma-separated KEY=VALUE pairs")
+        headers[key.strip()] = header_value.strip()
+    return headers
+
+
+def _merge_settings(config: Any, cli_values: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    settings = dict(DEFAULTS)
+    settings.update(_environment_defaults())
+    settings.update(_read_json_config(config))
+    if cli_values:
+        for key, value in cli_values.items():
+            if value is None:
+                continue
+            if key in {"headers", "resource_attributes"}:
+                merged = dict(settings.get(key) or {})
+                merged.update(value)
+                settings[key] = merged
+            else:
+                settings[key] = value
+
+    settings["headers"] = dict(settings.get("headers") or {})
+    settings["resource_attributes"] = dict(settings.get("resource_attributes") or {})
+    if settings.get("protocol") != "http/protobuf":
+        raise ValueError("Grafana Cloud export currently supports --protocol http/protobuf")
+    if settings.get("compression", "none").lower() not in {"none", "gzip", "deflate"}:
+        raise ValueError("--compression must be 'none', 'gzip', or 'deflate'")
+    if int(settings["period_ms"]) <= 0 or int(settings["granul_period_ms"]) <= 0:
+        raise ValueError("KPM reporting and granularity periods must be positive")
+    if int(settings["export_interval_ms"]) <= 0 or int(settings["export_timeout_s"]) <= 0:
+        raise ValueError("OpenTelemetry export interval and timeout must be positive")
+    return settings
+
+
+def _endpoint_for_metrics(endpoint: str) -> str:
+    """Turn an OTLP base URL into the signal-specific metrics URL."""
+    endpoint = endpoint.rstrip("/")
+    if endpoint.endswith("/v1/metrics"):
+        return endpoint
+    return f"{endpoint}/v1/metrics"
+
+
+def _grafana_headers(settings: Mapping[str, Any]) -> dict[str, str]:
+    headers = {str(key): str(value) for key, value in settings.get("headers", {}).items()}
+    instance_id = str(settings.get("instance_id", "")).strip()
+    token = str(settings.get("token", "")).strip()
+    if instance_id or token:
+        if not instance_id or not token:
+            raise ValueError("Set both --instance-id and --token for Grafana Cloud Basic authentication")
+        credentials = base64.b64encode(f"{instance_id}:{token}".encode("utf-8")).decode("ascii")
+        headers.setdefault("Authorization", f"Basic {credentials}")
+    if not headers:
+        raise ValueError("Provide Grafana Cloud credentials or OTLP headers")
+    return headers
+
+
+def _metric_name(value: str, prefix: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9_]", "_", value)
+    if not normalized or not normalized[0].isalpha():
+        normalized = f"m_{normalized}"
+    prefix = re.sub(r"[^a-zA-Z0-9_]", "_", prefix).strip("_")
+    return f"{prefix}_{normalized}" if prefix else normalized
+
+
+def _style_numbers(styles: Any) -> set[int]:
+    if isinstance(styles, Mapping):
+        candidates = list(styles.keys()) + list(styles.values())
+        styles = candidates
+    if isinstance(styles, (str, bytes)) or not isinstance(styles, Sequence):
+        styles = [styles]
+    numbers: set[int] = set()
+    for style in styles:
+        if isinstance(style, Mapping):
+            style = next(
+                (style[key] for key in ("style", "report_style", "ric_Style_Type") if key in style),
+                None,
+            )
+        try:
+            numbers.add(int(style))
+        except (TypeError, ValueError):
+            continue
+    return numbers
+
+
+def _metric_names(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, Mapping):
+        for key in ("metrics", "metric_names", "measTypes", "supported_metrics"):
+            if key in value:
+                return _metric_names(value[key])
+        value = value.keys()
+    if isinstance(value, (str, bytes)):
+        return [value.decode() if isinstance(value, bytes) else value]
+    names: list[str] = []
+    for item in value:
+        if isinstance(item, Mapping):
+            item = next((item[key] for key in ("name", "metric", "measName") if key in item), None)
+        if item is not None:
+            names.append(str(item))
+    return list(dict.fromkeys(names))
+
+
+def _numeric_values(value: Any) -> list[float]:
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return [number] if math.isfinite(number) else []
+    if isinstance(value, Mapping):
+        if "value" in value:
+            return _numeric_values(value["value"])
+        result: list[float] = []
+        for nested in value.values():
+            result.extend(_numeric_values(nested))
+        return result
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        result = []
+        for nested in value:
+            result.extend(_numeric_values(nested))
+        return result
+    return []
+
+
+class GrafanaOTLPKPMXapp(xAppBase):
+    """uRIC xApp exporting subscribed KPM measurements as OTLP metrics."""
+
+    def __init__(self, config: Any = None, ric_address: Optional[str] = None):
+        self.settings = _merge_settings(config)
+        if ric_address:
+            self.settings["ric"] = ric_address
+        super().__init__({}, ric_address=ric_address or self.settings.get("ric"))
+        resource_attributes: dict[str, str] = {
+            "service.name": str(self.settings["service_name"]),
+            "service.namespace": str(self.settings["service_namespace"]),
+        }
+        if self.settings.get("service_instance_id"):
+            resource_attributes["service.instance.id"] = str(self.settings["service_instance_id"])
+        if self.settings.get("deployment_environment"):
+            resource_attributes["deployment.environment.name"] = str(
+                self.settings["deployment_environment"]
+            )
+        resource_attributes.update(
+            {str(key): str(value) for key, value in self.settings["resource_attributes"].items()}
+        )
+
+        compression_name = self.settings["compression"].lower()
+        compression = {
+            "none": Compression.NoCompression,
+            "gzip": Compression.Gzip,
+            "deflate": Compression.Deflate,
+        }[compression_name]
+        exporter = OTLPMetricExporter(
+            endpoint=_endpoint_for_metrics(str(self.settings["endpoint"])),
+            headers=_grafana_headers(self.settings),
+            timeout=int(self.settings["export_timeout_s"]),
+            compression=compression,
+            certificate_file=self.settings.get("ca_cert") or None,
+            client_certificate_file=self.settings.get("client_cert") or None,
+            client_key_file=self.settings.get("client_key") or None,
+        )
         reader = PeriodicExportingMetricReader(
-            exporter, export_interval_millis=int(self.config.get("export_interval_ms", self.report_period)),
-            export_timeout_millis=timeout_ms)
-        resource = Resource.create({SERVICE_NAME: self.config.get("service_name", "uric")})
-        self.log.info("Exporting KPM metrics to %s", endpoint or "the OTEL_EXPORTER_OTLP_* endpoint")
-        return MeterProvider(metric_readers=[reader], resource=resource, shutdown_on_exit=False)
+            exporter,
+            export_interval_millis=int(self.settings["export_interval_ms"]),
+            export_timeout_millis=int(self.settings["export_timeout_s"]) * 1000,
+        )
+        self._meter_provider = MeterProvider(
+            resource=Resource.create(resource_attributes), metric_readers=[reader]
+        )
+        self._meter = self._meter_provider.get_meter("uric.grafana_kpm_xapp", "1.0.0")
+        self._samples: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, float]] = {}
+        self._instruments: dict[str, Any] = {}
+        self._sample_lock = threading.Lock()
+        self._subscribed: set[tuple[str, int]] = set()
+        self._last_attempt: dict[tuple[str, int], float] = {}
+        self._closed = False
 
-    def observer(self, gauge_name):
-        """Gauge callback: the latest value of every series of ``gauge_name``."""
-        def observe(options):
-            with self.lock:
-                return [Observation(value, dict(attributes))
-                        for (name, attributes), value in self.series.items() if name == gauge_name]
-        return observe
+    def _ensure_instrument(self, ran_metric_name: str) -> None:
+        name = _metric_name(ran_metric_name, str(self.settings["metric_prefix"]))
+        with self._sample_lock:
+            if name in self._instruments:
+                return
 
-    def record(self, metric_name, values, **attributes):
-        """Store the latest value of a KPM measurement (one value per granularity period)."""
-        value = values[-1] if values else None
-        if not isinstance(value, (int, float)):
+            def observe(_options: Any = None, instrument_name: str = name) -> list[Observation]:
+                now = time.monotonic()
+                ttl = float(self.settings["sample_ttl_s"])
+                with self._sample_lock:
+                    if ttl > 0:
+                        expired = [
+                            key
+                            for key, (_value, observed_at) in self._samples.items()
+                            if now - observed_at > ttl
+                        ]
+                        for key in expired:
+                            del self._samples[key]
+                    return [
+                        Observation(value, attributes=dict(attributes))
+                        for (current_name, attributes), (value, observed_at) in self._samples.items()
+                        if current_name == instrument_name and (ttl <= 0 or now - observed_at <= ttl)
+                    ]
+
+            self._instruments[name] = self._meter.create_observable_gauge(
+                name,
+                callbacks=[observe],
+                description=f"Latest KPM reading for {ran_metric_name}",
+            )
+
+    def _store_value(self, metric: str, value: float, attributes: Mapping[str, Any]) -> None:
+        name = _metric_name(metric, str(self.settings["metric_prefix"]))
+        normalized_attributes = tuple(
+            sorted((str(key), str(item)) for key, item in attributes.items() if item is not None)
+        )
+        self._ensure_instrument(metric)
+        with self._sample_lock:
+            self._samples[(name, normalized_attributes)] = (value, time.monotonic())
+
+    def _store_metric_map(self, metric_map: Any, attributes: Mapping[str, Any]) -> None:
+        if not isinstance(metric_map, Mapping):
             return
-        base_name, labels = split_metric(metric_name)
-        gauge_name = INVALID_NAME_CHARS.sub("_", f"{self.metric_prefix}.{base_name}")
-        if gauge_name not in self.gauges:
-            self.gauges[gauge_name] = self.meter.create_observable_gauge(
-                gauge_name, callbacks=[self.observer(gauge_name)], description=f"KPM {base_name}")
-        with self.lock:
-            self.series[gauge_name, tuple(sorted({**labels, **attributes}.items()))] = value
+        for metric, raw_value in metric_map.items():
+            if metric in {"granulPeriod", "measData", "measInfoList", "measCondUEidList"}:
+                continue
+            values = _numeric_values(raw_value)
+            if values:
+                # KPM vectors can contain multiple samples; a gauge represents the latest one.
+                self._store_value(str(metric), values[-1], {
+                    **attributes,
+                    "oran.kpm.metric_name": str(metric),
+                })
 
-    def prune(self, e2_node_ids, ue_ids):
-        """Forget the series of the E2 nodes and UEs that are no longer known by the RIC."""
-        def alive(attributes):
-            return attributes["e2_node_id"] in e2_node_ids and attributes.get("ue_id", "") in ue_ids | {""}
-        with self.lock:
-            self.series = {key: value for key, value in self.series.items() if alive(dict(key[1]))}
+    def _record_report(
+        self, e2_node_id: str, subscription_id: Any, report_style: int, header: Any, message: Any
+    ) -> None:
+        try:
+            measurements = self.e2sm_kpm.extract_meas_data(message)
+            base_attributes = {
+                "e2.node.id": str(e2_node_id),
+                "e2.subscription.id": str(subscription_id),
+                "oran.kpm.report_style": str(report_style),
+            }
+            if not isinstance(measurements, Mapping):
+                return
+            ue_measurements = measurements.get("ueMeasData", {})
+            node_measurements = measurements.get("measData")
+            if isinstance(ue_measurements, Mapping):
+                for ue_id, ue_data in ue_measurements.items():
+                    if isinstance(ue_data, Mapping):
+                        self._store_metric_map(ue_data.get("measData", ue_data), {
+                            **base_attributes,
+                            "oran.kpm.scope": "ue",
+                            "oran.kpm.ue_id": str(ue_id),
+                        })
+            if isinstance(node_measurements, Mapping):
+                self._store_metric_map(node_measurements, {
+                    **base_attributes,
+                    "oran.kpm.scope": "node",
+                })
+        except Exception:
+            self.log.exception("Could not export a KPM indication from E2 node %s", e2_node_id)
 
-    # ------------------------------------------------------------------ callbacks
+    def _supported_metrics(self, node_id: str, style: int) -> list[str]:
+        names = _metric_names(self.e2sm_kpm.get_supported_metrics(node_id, style))
+        configured_names = self.settings.get("metric_names")
+        if configured_names:
+            requested = set(_metric_names(configured_names))
+            names = [name for name in names if name in requested]
+        return names
 
-    def node_subscription_callback(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
-        """KPM report style 1 (indication message format 1)."""
-        self.indications += 1
-        meas_data = self.e2sm_kpm.extract_meas_data(indication_msg)
-        for metric_name, values in meas_data.get("measData", {}).items():
-            self.record(metric_name, values, e2_node_id=e2_agent_id)
-
-    def ue_subscription_callback(self, e2_agent_id, subscription_id, indication_hdr, indication_msg):
-        """KPM report style 4 (indication message format 3)."""
-        self.indications += 1
-        meas_data = self.e2sm_kpm.extract_meas_data(indication_msg)
-        for ue_id, ue_meas_data in meas_data.get("ueMeasData", {}).items():
-            for metric_name, values in ue_meas_data["measData"].items():
-                self.record(metric_name, values, e2_node_id=e2_agent_id, ue_id=ue_id)
-
-    # ------------------------------------------------------------------ subscriptions
-
-    def subscribe_e2_node(self, e2_node):
-        e2_node_id = e2_node["id"]
-        info = self.nodes[e2_node_id] = {"subscriptions": [], "errors": []}
-        if "KPM" not in {f["service_model"] for f in e2_node["ran_functions"]}:
+    def _subscribe(self, node_id: str, style: int) -> None:
+        key = (node_id, style)
+        if key in self._subscribed:
             return
-        report_styles = self.e2sm_kpm.get_report_styles(e2_node_id)
+        now = time.monotonic()
+        retry_after = float(self.settings["discovery_interval_s"])
+        if now - self._last_attempt.get(key, 0.0) < retry_after:
+            return
+        self._last_attempt[key] = now
 
-        if 1 in report_styles:
-            metric_names = self.node_metrics or self.e2sm_kpm.get_supported_metrics(e2_node_id, 1)
-            self.log.info("Subscribe to E2 node ID: %s, RAN func: e2sm_kpm, Report Style: 1, metrics: %s",
-                          e2_node_id, metric_names)
+        try:
+            metric_names = self._supported_metrics(node_id, style)
+            if not metric_names:
+                return
+            callback = lambda agent, sub, hdr, msg, report_style=style: self._record_report(
+                agent, sub, report_style, hdr, msg
+            )
+            period = int(self.settings["period_ms"])
+            granularity = int(self.settings["granul_period_ms"])
+            if style == 1:
+                self.e2sm_kpm.subscribe_report_service_style_1(
+                    node_id, period, metric_names, granularity, callback
+                )
+            elif style == 4:
+                self.e2sm_kpm.subscribe_report_service_style_4(
+                    node_id,
+                    period,
+                    _STYLE_4_MATCH_ALL_CONDITION,
+                    metric_names,
+                    granularity,
+                    callback,
+                )
+            else:
+                return
+            self._subscribed.add(key)
+            self.log.info(
+                "Subscribed to %d KPM metrics on node %s (report style %d)",
+                len(metric_names),
+                node_id,
+                style,
+            )
+        except Exception:
+            self.log.exception("Could not subscribe to KPM on node %s (style %d)", node_id, style)
+
+    def _discover_and_subscribe(self, selected_node: Optional[str] = None) -> None:
+        try:
+            node_ids = [selected_node] if selected_node else list(self.get_e2_node_ids())
+        except Exception:
+            self.log.exception("Could not discover connected E2 nodes")
+            return
+        live_nodes = {str(node_id) for node_id in node_ids}
+        if selected_node is None:
+            self._subscribed = {
+                (node, style) for node, style in self._subscribed if node in live_nodes
+            }
+            self._last_attempt = {
+                key: value for key, value in self._last_attempt.items() if key[0] in live_nodes
+            }
+        for node_id in node_ids:
+            node_id = str(node_id)
             try:
-                sub_id = self.e2sm_kpm.subscribe_report_service_style_1(
-                    e2_node_id, self.report_period, metric_names, self.granul_period,
-                    self.node_subscription_callback)
-                info["subscriptions"].append({"style": "kpm 1", "id": sub_id})
-            except RICError as e:
-                info["errors"].append(f"kpm 1: {e}")
-
-        if 4 in report_styles:
-            metric_names = self.ue_metrics or self.e2sm_kpm.get_supported_metrics(e2_node_id, 4)
-            self.log.info("Subscribe to E2 node ID: %s, RAN func: e2sm_kpm, Report Style: 4, metrics: %s",
-                          e2_node_id, metric_names)
-            try:
-                sub_id = self.e2sm_kpm.subscribe_report_service_style_4(
-                    e2_node_id, self.report_period, MATCH_ALL_UES, metric_names, self.granul_period,
-                    self.ue_subscription_callback)
-                info["subscriptions"].append({"style": "kpm 4", "id": sub_id})
-            except RICError as e:
-                info["errors"].append(f"kpm 4: {e}")
-
-        for err in info["errors"]:
-            self.log.warning("%s: %s", e2_node_id, err)
-
-    # ------------------------------------------------------------------ main loop
+                styles = _style_numbers(self.e2sm_kpm.get_report_styles(node_id))
+                for style in (1, 4):
+                    if style in styles:
+                        self._subscribe(node_id, style)
+            except Exception:
+                self.log.exception("Could not inspect KPM capabilities for E2 node %s", node_id)
 
     @xAppBase.start_function
-    def start(self, poll_period_s=None):
-        poll_period = poll_period_s or float(self.config.get("poll_period_s", 1.0))
+    def start(self, e2_node_id: Optional[str] = None, metric_names: Any = None) -> None:
+        """Discover nodes and subscribe to all available node and UE KPM metrics."""
+        if metric_names is not None:
+            self.settings["metric_names"] = metric_names
+        selected_node = str(e2_node_id) if e2_node_id else None
+        self.log.info("Starting Grafana Cloud OTLP KPM exporter xApp")
         while self.running:
-            try:
-                e2_nodes = {n["id"]: n for n in self.get_e2_nodes()}
-                for e2_node_id in set(self.nodes) - set(e2_nodes):   # node gone: forget it
-                    self.nodes.pop(e2_node_id)
-                for e2_node_id, e2_node in e2_nodes.items():
-                    if e2_node_id not in self.nodes:
-                        self.subscribe_e2_node(e2_node)
-                self.prune(set(e2_nodes), {u["key"] for u in self.get_ues()})
-                self.set_status(nodes=self.nodes, indications=self.indications,
-                                gauges=len(self.gauges), series=len(self.series))
-            except RICError as e:
-                self.log.warning("%s", e)
-            self.sleep(poll_period)
+            self._discover_and_subscribe(selected_node)
+            self.sleep(float(self.settings["discovery_interval_s"]))
 
-    def stop(self):
-        """Flush the pending metrics, then unsubscribe everything and stop."""
-        self.meter_provider.shutdown()
-        super().stop()
+    def stop(self) -> None:
+        try:
+            if not self._closed:
+                self._closed = True
+                self._meter_provider.shutdown()
+        finally:
+            super().stop()
+
+
+def _arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", help="JSON file with xApp and OpenTelemetry settings")
+    parser.add_argument("--ric", help="uRIC xApp interface address (default: 127.0.0.1:4560)")
+    parser.add_argument("--endpoint", help="OTLP/HTTP endpoint or Grafana Cloud /otlp base URL")
+    parser.add_argument("--protocol", choices=("http/protobuf",), help="OTLP protocol")
+    parser.add_argument("--instance-id", help="Grafana Cloud stack/instance ID")
+    parser.add_argument("--token", help="Grafana Cloud OTLP access token")
+    parser.add_argument("--service-name", help="OpenTelemetry service.name resource attribute")
+    parser.add_argument("--service-instance-id", help="OpenTelemetry service.instance.id")
+    parser.add_argument("--service-namespace", help="OpenTelemetry service.namespace")
+    parser.add_argument("--deployment-environment", help="OpenTelemetry deployment environment")
+    parser.add_argument("--resource-attribute", action="append", metavar="KEY=VALUE")
+    parser.add_argument("--header", action="append", metavar="KEY=VALUE", help="Additional OTLP header")
+    parser.add_argument("--export-interval-ms", type=int, help="OTLP metrics export interval")
+    parser.add_argument("--export-timeout-s", type=int, help="OTLP export request timeout")
+    parser.add_argument(
+        "--compression", choices=("none", "gzip", "deflate"), help="OTLP HTTP compression"
+    )
+    parser.add_argument("--ca-cert", help="CA certificate bundle path for OTLP TLS")
+    parser.add_argument("--client-cert", help="Client certificate path for mutual TLS")
+    parser.add_argument("--client-key", help="Client private key path for mutual TLS")
+    parser.add_argument("--period-ms", type=int, help="KPM subscription reporting period")
+    parser.add_argument("--granul-period-ms", type=int, help="KPM granularity period")
+    parser.add_argument("--discovery-interval-s", type=float, help="How often to discover new E2 nodes")
+    parser.add_argument("--sample-ttl-s", type=float, help="Drop gauge samples older than this; 0 disables expiry")
+    parser.add_argument("--metric-prefix", help="Prefix for exported metric names")
+    parser.add_argument(
+        "--metric-names",
+        help="Optional comma-separated metric allow-list; omit to export every supported metric",
+    )
+    return parser.parse_args()
+
+
+def _cli_settings(args: argparse.Namespace) -> dict[str, Any]:
+    settings = vars(args).copy()
+    settings.pop("config", None)
+    if settings.get("resource_attribute"):
+        attributes: dict[str, str] = {}
+        for item in settings.pop("resource_attribute"):
+            key, separator, value = item.partition("=")
+            if not separator or not key:
+                raise ValueError("--resource-attribute must use KEY=VALUE")
+            attributes[key] = value
+        settings["resource_attributes"] = attributes
+    else:
+        settings.pop("resource_attribute", None)
+    if settings.get("header"):
+        headers: dict[str, str] = {}
+        for item in settings.pop("header"):
+            key, separator, value = item.partition("=")
+            if not separator or not key:
+                raise ValueError("--header must use KEY=VALUE")
+            headers[key] = value
+        settings["headers"] = headers
+    else:
+        settings.pop("header", None)
+    if settings.get("metric_names"):
+        settings["metric_names"] = [name.strip() for name in settings["metric_names"].split(",") if name.strip()]
+    return settings
+
+
+def main() -> None:
+    import logging
+    
+    args = _arguments()
+    settings = _merge_settings(args.config, _cli_settings(args))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+
+    xapp = GrafanaOTLPKPMXapp(settings, ric_address=settings.get("ric", "127.0.0.1:4560"))
+    signal.signal(signal.SIGINT, xapp.signal_handler)
+    signal.signal(signal.SIGTERM, xapp.signal_handler)
+    xapp.start()
+    try:
+        while xapp.running:
+            time.sleep(0.5)
+    finally:
+        xapp.stop()
 
 
 if __name__ == "__main__":
-    import logging
-
-    parser = argparse.ArgumentParser(description="uric Grafana Cloud KPM exporter xApp")
-    parser.add_argument("--config", type=str, default="", help="xApp config file path (JSON)")
-    parser.add_argument("--ric", type=str, default=None, help="RIC xApp interface host:port (default 127.0.0.1:4560)")
-    parser.add_argument("--endpoint", type=str, default=None, help="OTLP/HTTP endpoint (Grafana Cloud .../otlp)")
-    parser.add_argument("--instance-id", type=str, default=None, help="Grafana Cloud instance ID")
-    parser.add_argument("--token", type=str, default=None, help="Grafana Cloud access token")
-    parser.add_argument("--service-name", type=str, default=None, help="OpenTelemetry service name (default uric)")
-    parser.add_argument("--export-interval-ms", type=int, default=None, help="OTLP export period (default --period-ms)")
-    parser.add_argument("--export-timeout-ms", type=int, default=None, help="OTLP export timeout (default 10000)")
-    parser.add_argument("--metric-prefix", type=str, default=None, help="Gauge name prefix (default kpm)")
-    parser.add_argument("--period-ms", type=int, default=None, help="Reporting period (default 1000)")
-    parser.add_argument("--granul-period-ms", type=int, default=None, help="Granular period (default --period-ms)")
-    parser.add_argument("--poll-period-s", type=float, default=None, help="The polling period (default 1.0)")
-    options = vars(parser.parse_args())
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
-
-    # Create the xApp: command line options override the config file.
-    myXapp = GrafanaOTLPKPMExporter(options.pop("config"), options.pop("ric"), **options)
-
-    # Connect exit signals.
-    signal.signal(signal.SIGQUIT, myXapp.signal_handler)
-    signal.signal(signal.SIGTERM, myXapp.signal_handler)
-    signal.signal(signal.SIGINT, myXapp.signal_handler)
-
-    # Start the xApp (flushes the metrics and unsubscribes everything at exit).
-    myXapp.start()
+    main()
