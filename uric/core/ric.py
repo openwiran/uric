@@ -33,7 +33,6 @@ from typing import Any, Callable, Iterable, Optional
 from ..codec import e2ap, kpm, rc
 from ..codec.asn import CodecError, to_jsonable
 from ..codec.e2ap import E2APMessage, cause, cause_str, global_node_key
-from ..codec.e2sm import resolve_ueid
 from . import events as ev
 from .events import EventBus
 from .latency import LatencyRecorder, now_ns
@@ -620,16 +619,6 @@ class NearRTRIC:
         if ue is not None:
             log.info("UE %s removed (%s)", key, reason)
             self.events.emit(ev.UE_REMOVED, {"key": key, "node_id": ue.node_id, "reason": reason})
-
-    def resolve_ue(self, node_id: Optional[str], ue: Any) -> Any:
-        """UEID CHOICE for ``ue``: a UE registry key, an integer (looked up on
-        ``node_id`` first, then on every node, falling back to ``gNB-DU-UEID``)
-        or a UEID tuple. Same rules as ``xAppBase._resolve_ue``; raises
-        :class:`RICError` for an unknown key or an invalid identifier."""
-        try:
-            return resolve_ueid(ue, node_id, lambda: ((u.key, u.node_id, u.ue_id) for u in self.ues.values()))
-        except ValueError as exc:
-            raise RICError(str(exc)) from None
 
     def register_ue(self, node_id: str, key: str, ue_id: Any) -> UE:
         """Let xApps add a UE they learned about by other means."""

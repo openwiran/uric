@@ -71,7 +71,7 @@ from ..codec import kpm as K
 from ..codec import rc as R
 from ..codec.asn import aper_decode
 from ..codec.e2ap import plmn_to_bytes  # noqa: F401  (re-export convenience)
-from ..codec.e2sm import NTP_EPOCH_OFFSET, gnb_du_ueid, gnb_ueid, nr_cgi, resolve_ueid, ue_key
+from ..codec.e2sm import NTP_EPOCH_OFFSET, gnb_du_ueid, gnb_ueid, nr_cgi, ue_key
 from ..core.latency import now_ns
 from ..core.ric import RICError
 from .links import Link, RemoteLink
@@ -335,11 +335,21 @@ class xAppBase:
         raise RICError(f"E2 node {e2_node_id} not connected")
 
     def _resolve_ue(self, e2_node_id: str, ue_id: Any):
-        try:
-            return resolve_ueid(ue_id, e2_node_id,
-                                lambda: ((u["key"], u["node_id"], u["ue_id_raw"]) for u in self.get_ues()))
-        except ValueError as exc:
-            raise RICError(str(exc)) from None
+        if isinstance(ue_id, tuple):
+            return ue_id
+        ues = self.get_ues()
+        if isinstance(ue_id, str):
+            for u in ues:
+                if u["key"] == ue_id:
+                    return u["ue_id_raw"]
+            raise RICError(f"unknown UE {ue_id!r}")
+        if isinstance(ue_id, int):
+            for scope in ([u for u in ues if u["node_id"] == e2_node_id], ues):
+                for u in scope:
+                    if u["key"].rsplit(":", 1)[-1] == str(ue_id):
+                        return u["ue_id_raw"]
+            return gnb_du_ueid(ue_id)  # same fallback as the OSC framework
+        raise RICError(f"invalid UE identifier {ue_id!r}")
 
 
 class e2sm_kpm_module:

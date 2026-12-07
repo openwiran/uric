@@ -5,7 +5,7 @@
   const state = {
     ric: null, nodes: [], ues: [], subs: [], xapps: [], events: [],
     nodeDetail: {}, history: {}, nodeSamples: {}, ueSamples: {}, live: false, ueFilter: "", ueNode: "", evFilter: "",
-    latency: null, ctl: null, rcTemplates: null,
+    latency: null,
   };
   const HIST = 60;
   const view = document.getElementById("view");
@@ -136,7 +136,6 @@
       const [ric, nodes, ues, subs, xapps] = await Promise.all([
         api("ric"), api("nodes"), api("ues"), api("subscriptions"), api("xapps")]);
       Object.assign(state, { ric, nodes, ues, subs, xapps });
-      if (ric.dashboard_control && state.rcTemplates === null) state.rcTemplates = await api("rc/templates").catch(() => ({}));
       // first load only: afterwards the RIC pushes a "latency" SSE event every 5 s
       if (state.latency === null) state.latency = await api("latency").catch(() => false);
       for (const n of nodes) for (const [k, v] of Object.entries(n.metrics || {})) pushHist(`n:${n.id}:${k}`, v);
@@ -218,9 +217,6 @@
     }
     view.innerHTML = html;
     view.querySelectorAll("details[data-k]").forEach((d) => { if (openDetails.has(d.dataset.k)) d.open = true; });
-    // the RC control panel is never rebuilt while open: its DOM node is moved into the fresh page
-    const slot = view.querySelector("[data-ctl-slot]");
-    if (slot && state.ctl) { slot.replaceWith(state.ctl.el); ctlSyncUes(state.ctl); }
     if (!navigated) window.scrollTo(0, scroll); else window.scrollTo(0, 0);
     bind();
   }
@@ -408,7 +404,7 @@
     </div>
     <div class="panel" style="margin-top:16px"><div class="panel-head"><h2>RAN functions &amp; service model capabilities</h2>
       <span class="muted">${n.ran_functions.length} function(s)</span></div>
-      <div class="panel-body">${n.ran_functions.map((f) => ranFunction(f, n)).join("") || '<div class="empty">No RAN functions</div>'}</div></div>
+      <div class="panel-body">${n.ran_functions.map(ranFunction).join("") || '<div class="empty">No RAN functions</div>'}</div></div>
     <div class="grid grid-2" style="margin-top:16px">
       <div class="panel"><div class="panel-head"><h2>Node KPIs (KPM)</h2>
         <div class="btns" style="align-items:center"><span class="muted">${n.metrics_ts ? "updated " + ago(n.metrics_ts) : "no node-level reports"}</span>
@@ -422,13 +418,13 @@
       <div class="panel-body flush table-wrap">${subsTable(subs)}</div></div>`;
   }
 
-  function ranFunction(f, n) {
+  function ranFunction(f) {
     const c = f.capabilities;
     const name = c && c.name ? c.name : {};
     let body;
     if (!c) body = `<div class="empty">Service model not recognised${f.error ? ": " + esc(f.error) : ""} (definition ${f.definition_len} bytes)</div>`;
     else if (f.service_model === "KPM") body = kpmCaps(c, f.id);
-    else body = rcCaps(c, f.id, n);
+    else body = rcCaps(c, f.id);
     return `<div class="fn"><div class="fn-head">${smBadge(f.service_model)}
       <span class="t">RAN function ${f.id}${name.short_name ? " · " + esc(name.short_name) : ""}</span>
       <span class="muted">${esc(name.description || "")}</span>
@@ -461,17 +457,12 @@
     }).join("")}</ul>`;
   }
 
-  function rcCaps(c, fid, n) {
-    const canCtl = n && n.connected && state.ric && state.ric.dashboard_control;
-    const ctlBtn = (s, a) => (canCtl ? `<div class="btns ctl-open"><button type="button" data-act="ctlopen" data-node="${esc(n.id)}"
-        data-fid="${esc(fid)}" data-style="${esc(s.type)}" data-action="${esc(a.id)}"
-        title="Build and send a RIC Control Request for this action">Send control…</button></div>` : "");
-    const slot = (s, a) => (n && state.ctl && state.ctl.key === ctlKey(n.id, fid, s.type, a.id) ? "<div data-ctl-slot></div>" : "");
+  function rcCaps(c, fid) {
     const ctl = (c.control_styles || []).map((s) => `<div class="style-block"><div class="sh"><b>Style ${esc(s.type)}</b> ${esc(s.name)}
         <span class="fmt">header fmt ${esc(s.header_format)} · message fmt ${esc(s.message_format)} · outcome fmt ${esc(s.outcome_format)}</span>
         <span class="badge b-muted">${s.actions.length} actions</span></div>
       <div class="sb">${s.actions.map((a) => `<details class="action" data-k="rc${fid}-c${s.type}-${a.id}"><summary>Action ${esc(a.id)}: ${esc(a.name)} <span class="muted">(${a.params.length} params)</span></summary>
-          ${paramTree(a.params) || '<div class="muted">no parameters</div>'}${ctlBtn(s, a)}${slot(s, a)}</details>`).join("") || '<div class="muted">no actions</div>'}
+          ${paramTree(a.params) || '<div class="muted">no parameters</div>'}</details>`).join("") || '<div class="muted">no actions</div>'}
         ${s.outcome_params && s.outcome_params.length ? `<details data-k="rc${fid}-co${s.type}"><summary>Outcome parameters</summary>${paramTree(s.outcome_params)}</details>` : ""}
       </div></div>`).join("");
     const rep = (c.report_styles || []).map((s) => `<div class="style-block"><div class="sh"><b>Style ${esc(s.type)}</b> ${esc(s.name)}
@@ -616,439 +607,6 @@
       <div class="panel events">${eventRows(evs)}</div>`;
   }
 
-  // ------------------------------------------------------------ ad-hoc E2SM-RC control
-  // One panel at a time, for a (node, RAN function, style, action). Its DOM node lives in
-  // ``state.ctl.el`` and is moved into each freshly rendered node page (see render()), so the
-  // 2 s refresh never rebuilds it. The form model mirrors the action's RAN parameter tree:
-  //   ELEMENT   {el: {inc, type, value, nbits, key}}
-  //   STRUCTURE {st: {id: node}}
-  //   LIST      {items: [{id: node}, ...]}
-  // Paths are arrays of string IDs and numeric list indices, shown as "1[0].2.11" like the API.
-  const CTL_TYPES = ["int", "real", "bool", "string", "octets", "bits"];
-  const CTL_HINT = { int: "integer", real: "e.g. 2.5", string: "PrintableString", octets: "hex, e.g. 00f110", bits: "value" };
-  const ctlKey = (node, fid, style, action) => `${node}|${fid}|${style}|${action}`;
-  const ctlStoreKey = (c) => `uric.ctl.${c.node}.${c.style}.${c.action}`;
-  const pathStr = (p) => p.reduce((s, x) => (typeof x === "number" ? `${s}[${x}]` : s ? `${s}.${x}` : String(x)), "");
-  const parsePath = (s) => [...String(s || "").matchAll(/\[(\d+)\]|(\d+)/g)].map((m) => (m[1] != null ? Number(m[1]) : m[2]));
-
-  function ctlModel(defs, saved) {
-    const m = {};
-    for (const d of defs || []) m[d.id] = ctlNode(d, saved && saved[d.id]);
-    return m;
-  }
-  function ctlNode(d, sv) {
-    const def = d.definition;
-    if (!def) {
-      const el = { inc: false, type: "int", value: "", nbits: "", key: false };
-      if (sv && sv.el) for (const k of Object.keys(el)) if (k in sv.el) el[k] = sv.el[k];
-      return { el };
-    }
-    if (def.kind === "list") {
-      const items = sv && Array.isArray(sv.items) && sv.items.length ? sv.items : [null];
-      return { items: items.map((it) => ctlModel(def.params, it)) };
-    }
-    return { st: ctlModel(def.params, sv && sv.st) };
-  }
-  // definition + model node at ``path``
-  function ctlResolve(c, path) {
-    let defs = c.defs, map = c.form.params, def = null, node = null;
-    for (const s of path) {
-      if (typeof s === "number") { map = node.items[s]; defs = def.definition.params; def = null; node = map; continue; }
-      if (node && node.st) { map = node.st; defs = def.definition.params; }
-      def = (defs || []).find((d) => String(d.id) === s);
-      node = map[s];
-    }
-    return { def, node };
-  }
-
-  function ctlTreeHtml(defs, map, path) {
-    if (!defs || !defs.length) return path.length ? "" : '<div class="muted">The node advertises no RAN parameters for this action.</div>';
-    return defs.map((d) => ctlNodeHtml(d, map[d.id], [...path, String(d.id)])).join("");
-  }
-  function ctlNodeHtml(d, node, path) {
-    const p = esc(JSON.stringify(path));
-    const label = `<span class="pid">${esc(d.id)}</span><span class="ctl-name">${esc(d.name || "")}</span>`;
-    if (node.el) {
-      const e = node.el;
-      const value = e.type === "bool"
-        ? `<select data-f="value" data-p="${p}" aria-label="value of ${esc(d.name)}">${["true", "false"].map((v) =>
-          `<option ${String(e.value) === v ? "selected" : ""}>${v}</option>`).join("")}</select>`
-        : `<input data-f="value" data-p="${p}" value="${esc(e.value)}" placeholder="${esc(CTL_HINT[e.type] || "")}"
-            spellcheck="false" aria-label="value of ${esc(d.name)}" ${/int|real|bits/.test(e.type) ? 'inputmode="decimal"' : ""}>`;
-      return `<div class="ctl-el${e.inc ? "" : " off"}" data-pp="${p}">
-        <label class="ctl-inc" title="Include this ELEMENT in the control message"><input type="checkbox" data-f="inc" data-p="${p}" ${e.inc ? "checked" : ""}>${label}</label>
-        <select data-f="type" data-p="${p}" aria-label="value type of ${esc(d.name)}">${CTL_TYPES.map((t) => `<option ${t === e.type ? "selected" : ""}>${t}</option>`).join("")}</select>
-        <span class="ctl-val">${value}${e.type === "bits" ? `<input class="ctl-nbits" data-f="nbits" data-p="${p}" value="${esc(e.nbits)}" placeholder="nbits" inputmode="numeric" aria-label="number of bits">` : ""}</span>
-        <label class="ctl-key" title="Key flag (ranP-Choice-ElementTrue)"><input type="checkbox" data-f="key" data-p="${p}" ${e.key ? "checked" : ""}>key</label>
-      </div>`;
-    }
-    if (node.items) {
-      return `<fieldset class="ctl-list" data-pp="${p}"><legend>${label} <span class="badge b-muted">list</span></legend>
-        ${node.items.map((it, i) => `<div class="ctl-item" data-pp="${esc(JSON.stringify([...path, i]))}"><div class="ctl-item-head"><span class="muted">item ${i}</span>
-          <button type="button" class="ctl-mini" data-ctl="rm" data-p="${esc(JSON.stringify([...path, i]))}" ${node.items.length < 2 ? "disabled" : ""}>remove</button></div>
-          ${ctlTreeHtml(d.definition.params, it, [...path, i])}</div>`).join("")}
-        <button type="button" class="ctl-mini" data-ctl="add" data-p="${p}">+ add item</button></fieldset>`;
-    }
-    return `<fieldset class="ctl-struct" data-pp="${p}"><legend>${label} <span class="badge b-muted">structure</span></legend>
-      ${ctlTreeHtml(d.definition.params, node.st, path)}</fieldset>`;
-  }
-
-  // client side validation; returns {value, nbits} or {msg}
-  function ctlElement(e) {
-    const raw = e.value == null ? "" : String(e.value), v = raw.trim();
-    switch (e.type) {
-      case "int":
-        if (!/^[+-]?\d+$/.test(v)) return { msg: "expected an integer" };
-        return { value: Number.isSafeInteger(Number(v)) ? Number(v) : v.replace(/^\+/, "") };  // big values as decimal strings
-      case "real":
-        if (v === "" || !isFinite(Number(v))) return { msg: "expected a real number" };
-        return { value: Number(v) };
-      case "bool":
-        if (v !== "true" && v !== "false") return { msg: "expected true or false" };
-        return { value: v === "true" };
-      case "string":
-        if (raw === "") return { msg: "empty value" };
-        if (!/^[A-Za-z0-9 '()+,\-./:=?]*$/.test(raw)) return { msg: "PrintableString allows A-Z a-z 0-9 space ' ( ) + , - . / : = ?" };
-        return { value: raw };
-      case "octets": {
-        const h = v.replace(/[\s:]/g, "").replace(/^0x/i, "");
-        if (!h || h.length % 2 || !/^[0-9a-fA-F]+$/.test(h)) return { msg: "expected hex octets, e.g. 00f110" };
-        return { value: h.toLowerCase() };
-      }
-      case "bits": {
-        const nb = String(e.nbits == null ? "" : e.nbits).trim();
-        if (!/^\d+$/.test(v)) return { msg: "bit string value must be a non-negative integer" };
-        if (!/^\d+$/.test(nb) || Number(nb) < 1) return { msg: "nbits must be an integer >= 1" };
-        if (BigInt(v) >= (1n << BigInt(nb))) return { msg: `value does not fit in ${nb} bits` };
-        return { value: Number.isSafeInteger(Number(v)) ? Number(v) : v, nbits: Number(nb) };
-      }
-    }
-    return { msg: "unknown type" };
-  }
-  function ctlCollect(defs, map, path, errs) {
-    const out = {};
-    for (const d of defs || []) {
-      const v = ctlCollectNode(d, map[d.id], [...path, String(d.id)], errs);
-      if (v) out[d.id] = v;
-    }
-    return Object.keys(out).length ? out : null;
-  }
-  function ctlCollectNode(d, node, path, errs) {
-    if (node.el) {
-      const e = node.el;
-      if (!e.inc) return null;
-      const r = ctlElement(e);
-      if (r.msg) { errs.push({ path, msg: r.msg }); return null; }
-      const o = { type: e.type, value: r.value };
-      if (e.type === "bits") o.nbits = r.nbits;
-      if (e.key) o.key = true;
-      return o;
-    }
-    if (node.items) {
-      const items = node.items.map((it, i) => ctlCollect(d.definition.params, it, [...path, i], errs));
-      if (!items.some(Boolean)) return null;
-      items.forEach((it, i) => { if (!it) errs.push({ path: [...path, i], msg: "list item has no included parameter (remove it)" }); });
-      return { list: items.map((it) => it || {}) };
-    }
-    const st = ctlCollect(d.definition.params, node.st, path, errs);
-    return st ? { structure: st } : null;
-  }
-  // typed tree (API format) -> form model; returns the number of nodes that did not fit the definition
-  function ctlApply(defs, map, typed) {
-    let missed = 0;
-    for (const [id, t] of Object.entries(typed || {})) {
-      const d = (defs || []).find((x) => String(x.id) === id);
-      const node = d && map[d.id];
-      if (!node) { missed++; continue; }
-      if (t.structure && node.st) missed += ctlApply(d.definition.params, node.st, t.structure);
-      else if (t.list && node.items) {
-        node.items = t.list.map(() => ctlModel(d.definition.params, null));
-        t.list.forEach((it, i) => { missed += ctlApply(d.definition.params, node.items[i], it); });
-      } else if (node.el && "type" in t) {
-        Object.assign(node.el, { inc: true, type: t.type || "int", value: t.value == null ? "" : String(t.value),
-          nbits: t.nbits == null ? "" : String(t.nbits), key: !!t.key });
-      } else missed++;
-    }
-    return missed;
-  }
-
-  function ctlBody(c, errs) {
-    const f = c.form;
-    const params = ctlCollect(c.defs, f.params, [], errs) || {};
-    if (!Object.keys(params).length && !errs.length) errs.push({ path: [], msg: "include at least one RAN parameter" });
-    let ue = f.ue;
-    if (ue === "__raw__") {
-      if (!/^\d+$/.test(String(f.rawUe).trim())) errs.push({ path: "ue", msg: "the raw UE ID must be a non-negative integer" });
-      ue = Number(f.rawUe);
-    } else if (!ue) errs.push({ path: "ue", msg: "pick a UE" });
-    const body = { ran_function_id: c.fid, ue, style: c.style, action: c.action, params, ack: !!f.ack };
-    if (f.decision) body.decision = f.decision;
-    if (f.strict) body.strict = true;
-    return body;
-  }
-
-  function ctlUeOptions(c) {
-    const ues = state.ues.filter((u) => u.node_id === c.node);
-    const cur = c.form.ue;
-    const opts = ues.map((u) => `<option value="${esc(u.key)}" ${u.key === cur ? "selected" : ""}>${esc(u.key)} · ${esc(u.ue_id.type || "")} · ${cellStr(u.cell)}</option>`);
-    if (cur && cur !== "__raw__" && !ues.some((u) => u.key === cur)) opts.push(`<option value="${esc(cur)}" selected>${esc(cur)} (not in the registry)</option>`);
-    opts.push(`<option value="__raw__" ${cur === "__raw__" ? "selected" : ""}>raw integer UE ID…</option>`);
-    return opts.join("");
-  }
-  // keep the UE list current without rebuilding the panel
-  function ctlSyncUes(c) {
-    const sel = c.el.querySelector('select[data-f="ue"]');
-    if (!sel || document.activeElement === sel) return;
-    const html = ctlUeOptions(c);
-    if (sel.dataset.sig !== html) { sel.innerHTML = html; sel.dataset.sig = html; }
-  }
-
-  function ctlOpen(nodeId, fid, style, action) {
-    const n = state.nodes.find((x) => x.id === nodeId);
-    const f = n && n.ran_functions.find((x) => x.id === fid);
-    const s = f && f.capabilities && (f.capabilities.control_styles || []).find((x) => x.type === style);
-    const a = s && s.actions.find((x) => x.id === action);
-    if (!a) { toast("Unknown control action", true); return; }
-    const key = ctlKey(nodeId, fid, style, action);
-    if (state.ctl && state.ctl.key === key) { state.ctl.el.scrollIntoView({ block: "nearest", behavior: "smooth" }); return; }
-    const c = { key, node: nodeId, fid, style, action, name: a.name, styleName: s.name, defs: a.params || [] };
-    let saved = null;
-    try { saved = JSON.parse(localStorage.getItem(ctlStoreKey(c)) || "null"); } catch (e) { saved = null; }
-    c.form = { ue: "", rawUe: "", decision: "", ack: true, strict: false };
-    if (saved && typeof saved === "object") for (const k of Object.keys(c.form)) if (k in saved) c.form[k] = saved[k];
-    try { c.form.params = ctlModel(c.defs, saved && saved.params); } catch (e) { c.form.params = ctlModel(c.defs, null); }
-    if (!c.form.ue) {
-      const first = state.ues.find((u) => u.node_id === nodeId);
-      c.form.ue = first ? first.key : "__raw__";
-    }
-    c.el = document.createElement("div");
-    c.el.className = "ctl-panel";
-    ctlBuild(c);
-    ctlBind(c);
-    if (state.ctl) state.ctl.el.remove();
-    state.ctl = c;
-    render();
-    const d = c.el.closest("details");
-    if (d) d.open = true;
-    c.el.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }
-
-  function ctlBuild(c) {
-    const f = c.form;
-    const tpl = (state.rcTemplates || {})[`${c.style}/${c.action}`];
-    c.el.innerHTML = `
-      <div class="ctl-head"><div><b>RIC Control Request</b> · style ${esc(c.style)} / action ${esc(c.action)} · ${esc(c.name)}
-          <div class="muted">${esc(c.node)} · RAN function ${esc(c.fid)} · control header / message format 1</div></div>
-        <div class="btns">${tpl ? `<button type="button" data-ctl="fill" title="Fill the form with an example built by the uric codec">Fill example</button>` : ""}
-          <button type="button" data-ctl="clear">Clear</button><button type="button" data-ctl="close" aria-label="Close the control panel">Close</button></div></div>
-      <div class="ctl-opts">
-        <label>UE <select data-f="ue">${ctlUeOptions(c)}</select></label>
-        <input data-f="rawUe" value="${esc(f.rawUe)}" placeholder="raw integer UE ID" inputmode="numeric" aria-label="raw integer UE ID" ${f.ue === "__raw__" ? "" : "hidden"}>
-        <label>Decision <select data-f="decision">${["", "accept", "reject"].map((v) => `<option value="${v}" ${f.decision === v ? "selected" : ""}>${v || "(none)"}</option>`).join("")}</select></label>
-        <label class="ctl-check"><input type="checkbox" data-f="ack" ${f.ack ? "checked" : ""}>request ack</label>
-        <label class="ctl-check" title="Reject IDs or shapes that are not in the node's action definition (otherwise: warnings)"><input type="checkbox" data-f="strict" ${f.strict ? "checked" : ""}>strict</label>
-      </div>
-      <div class="muted ctl-help">RAN function definitions give no value type: pick one for each included ELEMENT. Only ticked ELEMENTs are sent.</div>
-      <div class="ctl-tree">${ctlTreeHtml(c.defs, f.params, [])}</div>
-      <div class="ctl-errors" role="alert" hidden></div>
-      <div class="btns ctl-actions">
-        <button type="button" data-ctl="preview" title="Encode and decode without sending">Preview</button>
-        <button type="button" class="primary" data-ctl="send">Send</button>
-        <button type="button" data-ctl="json" title="Copy the REST request body">Copy as JSON</button>
-        <button type="button" data-ctl="curl" title="Copy a curl command that sends this control">Copy as curl</button>
-      </div>
-      <div class="ctl-result" aria-live="polite"></div>`;
-    const sel = c.el.querySelector('select[data-f="ue"]');
-    sel.dataset.sig = sel.innerHTML;
-  }
-
-  function ctlRedrawTree(c) {
-    c.el.querySelector(".ctl-tree").innerHTML = ctlTreeHtml(c.defs, c.form.params, []);
-  }
-  let ctlSaveTimer = null;
-  function ctlSave(c) {
-    clearTimeout(ctlSaveTimer);
-    ctlSaveTimer = setTimeout(() => {
-      try { localStorage.setItem(ctlStoreKey(c), JSON.stringify(c.form)); } catch (e) { /* storage full or disabled */ }
-    }, 300);
-  }
-
-  function ctlBind(c) {
-    const onField = (ev) => {
-      const t = ev.target, fld = t.dataset && t.dataset.f;
-      if (!fld) return;
-      // selects and checkboxes are handled on "change", text inputs on "input"
-      if (ev.type === "input" && (t.tagName === "SELECT" || t.type === "checkbox")) return;
-      const val = t.type === "checkbox" ? t.checked : t.value;
-      if (!t.dataset.p) {
-        c.form[fld] = val;
-        if (fld === "ue") c.el.querySelector('[data-f="rawUe"]').hidden = val !== "__raw__";
-        t.classList.remove("bad");
-        ctlSave(c);
-        return;
-      }
-      const { node } = ctlResolve(c, JSON.parse(t.dataset.p));
-      if (!node || !node.el) return;
-      const e = node.el;
-      e[fld] = val;
-      if (fld !== "inc" && !e.inc) e.inc = true;  // editing an ELEMENT includes it
-      if (fld === "type") {
-        if (val === "bool" && e.value !== "true" && e.value !== "false") e.value = "true";
-        if (val !== "bool" && (e.value === "true" || e.value === "false")) e.value = "";
-        ctlRedrawTree(c);
-      } else {
-        const row = t.closest(".ctl-el");
-        if (row) {
-          row.classList.toggle("off", !e.inc);
-          row.classList.remove("bad");
-          row.querySelector('[data-f="inc"]').checked = e.inc;
-        }
-      }
-      ctlSave(c);
-    };
-    c.el.addEventListener("input", onField);
-    c.el.addEventListener("change", onField);
-    c.el.addEventListener("click", (ev) => {
-      const b = ev.target.closest("button[data-ctl]");
-      if (b && c.el.contains(b)) ctlAction(c, b);
-    });
-  }
-
-  function ctlShowErrors(c, errs) {
-    c.el.querySelectorAll(".bad").forEach((x) => x.classList.remove("bad"));
-    const box = c.el.querySelector(".ctl-errors");
-    box.hidden = !errs.length;
-    box.innerHTML = errs.map((e) => `<div>${e.path === "ue" ? "UE" : esc(pathStr(e.path) || "params")}: ${esc(e.msg)}</div>`).join("");
-    for (const e of errs) {
-      let el = null;
-      if (e.path === "ue") el = c.el.querySelector(c.form.ue === "__raw__" ? '[data-f="rawUe"]' : 'select[data-f="ue"]');
-      else if (e.path.length) {
-        const k = JSON.stringify(e.path);
-        el = [...c.el.querySelectorAll("[data-pp]")].find((x) => x.dataset.pp === k);
-      }
-      if (el) el.classList.add("bad");
-    }
-    const first = c.el.querySelector(".bad");
-    if (first) first.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }
-
-  async function ctlPost(path, body) {
-    const r = await fetch("api/" + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const data = await r.json().catch(() => ({ error: r.statusText }));
-    return { ok: r.ok, status: r.status, data };
-  }
-
-  function ctlResultHtml(r) {
-    const badge = !r.sent ? '<span class="badge b-accent">preview · not sent</span>'
-      : !r.ack ? '<span class="badge b-ok">sent · no ack requested</span>'
-        : r.success ? '<span class="badge b-ok">RIC Control Acknowledge</span>' : '<span class="badge b-err">RIC Control Failure</span>';
-    const facts = [
-      r.cause ? `cause <b>${esc(r.cause)}</b>` : "",
-      r.elapsed_ms != null ? `RTT <b>${ms(r.elapsed_ms)}</b> ms` : "",
-      `UE <span class="mono">${esc(r.ue_key)}</span>`,
-      `header ${r.header_len} B · message ${r.message_len} B`,
-    ].filter(Boolean).join(" · ");
-    const warn = (r.warnings || []).length ? `<div class="ctl-warn"><b>Not in the node's action definition</b> (sent anyway, use "strict" to refuse):
-      ${r.warnings.map((w) => `<div class="mono">${esc(w)}</div>`).join("")}</div>` : "";
-    const outcome = r.sent && (r.outcome_params || r.outcome) ? `<div class="ctl-sub">Decoded outcome</div>
-      <pre class="json">${esc(JSON.stringify(r.outcome_params || r.outcome, null, 2))}</pre>` : "";
-    return `<div class="ctl-res-head">${badge}<span class="muted">${facts}</span><span class="muted ctl-time">${new Date().toLocaleTimeString()}</span></div>
-      ${warn}${outcome}
-      <div class="ctl-sub">On the wire (APER)</div>
-      <pre class="json ctl-hex">RICcontrolHeader  ${esc(r.header_hex)}\nRICcontrolMessage ${esc(r.message_hex)}</pre>
-      <div class="ctl-sub">Decoded header and message</div>
-      <pre class="json">${esc(JSON.stringify({ header: r.header, message: r.message }, null, 2))}</pre>`;
-  }
-
-  function ctlCurl(c, body) {
-    const base = location.origin + location.pathname.replace(/[^/]*$/, "");
-    const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
-    return `curl -sS -X POST -H 'Content-Type: application/json' \\\n  --data ${q(JSON.stringify(body))} \\\n  ${q(`${base}api/nodes/${encodeURIComponent(c.node)}/control`)}`;
-  }
-
-  async function ctlAction(c, b) {
-    const what = b.dataset.ctl;
-    if (what === "close") {
-      c.el.remove();
-      if (state.ctl === c) state.ctl = null;
-      render();
-      return;
-    }
-    if (what === "add" || what === "rm") {
-      const path = JSON.parse(b.dataset.p);
-      if (what === "add") {
-        const { def, node } = ctlResolve(c, path);
-        node.items.push(ctlModel(def.definition.params, null));
-      } else {
-        const { node } = ctlResolve(c, path.slice(0, -1));
-        node.items.splice(path[path.length - 1], 1);
-      }
-      ctlRedrawTree(c);
-      ctlSave(c);
-      return;
-    }
-    if (what === "clear") {
-      c.form.params = ctlModel(c.defs, null);
-      ctlRedrawTree(c);
-      ctlShowErrors(c, []);
-      c.el.querySelector(".ctl-result").innerHTML = "";
-      ctlSave(c);
-      return;
-    }
-    if (what === "fill") {
-      const raw = String(c.form.rawUe).trim();
-      const ue = c.form.ue === "__raw__"
-        ? state.ues.find((u) => u.node_id === c.node && u.key.split(":").pop() === raw) || state.ues.find((u) => u.key.split(":").pop() === raw)
-        : state.ues.find((u) => u.key === c.form.ue);
-      const here = ue && ue.cell ? ue.cell.nci : null;
-      // handover example: a cell of another UE (other than the current serving cell), else the serving cell
-      const other = state.ues.map((u) => u.cell).find((x) => x && x.type === "nr" && x.nci !== here);
-      const nci = other ? other.nci : here != null ? here : 1;
-      try {
-        const t = (await api(`rc/templates?plmn=${encodeURIComponent((state.ric && state.ric.plmn) || "")}&nci=${nci}`))[`${c.style}/${c.action}`];
-        c.form.params = ctlModel(c.defs, null);
-        const missed = ctlApply(c.defs, c.form.params, t.params);
-        ctlRedrawTree(c);
-        ctlShowErrors(c, []);
-        ctlSave(c);
-        toast(`Example filled (${Object.entries(t.inputs).map(([k, v]) => `${k}=${v}`).join(", ")})` +
-          (missed ? ` – ${missed} parameter(s) not in this node's definition were skipped` : ""), !!missed);
-      } catch (e) { toast(e.message, true); }
-      return;
-    }
-    const errs = [];
-    const body = ctlBody(c, errs);
-    ctlShowErrors(c, errs);
-    if (errs.length) return;
-    if (what === "json" || what === "curl") {
-      try {
-        await copyText(what === "json" ? JSON.stringify(body, null, 2) : ctlCurl(c, body));
-        toast(what === "json" ? "Request body copied to the clipboard" : "curl command copied to the clipboard");
-      } catch (e) { toast(`Copy failed: ${e.message}`, true); }
-      return;
-    }
-    const send = what === "send";
-    if (send && !confirm(`Send a RIC Control Request (style ${c.style} / action ${c.action}, ${c.name}) to UE ${body.ue} on ${c.node}?`)) return;
-    const res = c.el.querySelector(".ctl-result");
-    c.el.querySelectorAll(".ctl-actions button").forEach((x) => { x.disabled = true; });
-    try {
-      const r = await ctlPost(`nodes/${encodeURIComponent(c.node)}/control${send ? "" : "/preview"}`, body);
-      if (!r.ok) {
-        res.innerHTML = `<div class="ctl-res-head"><span class="badge b-err">HTTP ${r.status}</span><span>${esc(r.data.error || "request failed")}</span></div>
-          ${(r.data.warnings || []).map((w) => `<div class="mono muted">${esc(w)}</div>`).join("")}`;
-        if (r.data.path != null && r.data.path !== "") ctlShowErrors(c, [{ path: parsePath(r.data.path), msg: r.data.error }]);
-        return;
-      }
-      res.innerHTML = ctlResultHtml(r.data);
-      if (send) toast(r.data.success ? `Control acknowledged by ${c.node}` : `Control refused: ${r.data.cause || "failure"}`, !r.data.success);
-    } catch (e) {
-      res.innerHTML = `<div class="ctl-res-head"><span class="badge b-err">error</span><span>${esc(e.message)}</span></div>`;
-    } finally {
-      c.el.querySelectorAll(".ctl-actions button").forEach((x) => { x.disabled = false; });
-      if (send) scheduleRefresh();
-    }
-  }
-
   // ------------------------------------------------------------ actions
   function bind() {
     view.querySelectorAll("[data-href]").forEach((el) => el.addEventListener("click", (ev) => {
@@ -1089,10 +647,6 @@
 
   async function act(b) {
     const a = b.dataset.act;
-    if (a === "ctlopen") {
-      ctlOpen(b.dataset.node, Number(b.dataset.fid), Number(b.dataset.style), Number(b.dataset.action));
-      return;
-    }
     if (a === "kpicsv") {
       const node = b.dataset.node;
       const samples = state.nodeSamples[node] || [];
