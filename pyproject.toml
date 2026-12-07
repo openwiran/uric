@@ -23,4 +23,4 @@ uric-sim = "uric.sim.__main__:main"
 include = ["uric*"]
 
 [tool.setuptools.package-data]
-uric = ["dashboard/*", "asn1/*", "xapps/*.html"]
+uric = ["dashboard/*", "asn1/*"]
