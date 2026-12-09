@@ -136,7 +136,7 @@ def o_rrm_policy_ratio_control(mcc: str, mnc: str, nr_cell_id: Any, sst: int, mi
     values carry resource type ``PRB``, the new values ``PRB_DL``.
     """
     member = rrm_policy_member(mcc, mnc, sst, sd)
-    old = o_rrm_policy_ratio([member], min_ratio, max_ratio, dedicated_ratio, resource_type="PRB")
+    old = o_rrm_policy_ratio([member], min_ratio, max_ratio, dedicated_ratio, resource_type="PRB_DL")
     new = o_rrm_policy_ratio([dict(member)], min_ratio, max_ratio, dedicated_ratio, resource_type="PRB_DL")
     msg = control_message_cells([(cell_global_id(mcc, mnc, nr_cell_id),
                                   [configuration_structure(O_RRM_POLICY_RATIO, new, old)])])
