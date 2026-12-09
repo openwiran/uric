@@ -57,6 +57,7 @@ import threading
 from enum import Enum
 from typing import Any, Callable, Optional, Sequence
 
+from ..codec import ccc as C
 from ..codec import kpm as K
 from ..codec import rc as R
 from ..codec.asn import aper_decode
@@ -74,6 +75,7 @@ class e2sm_types(Enum):
     E2SM_UNKNOWN = 0
     E2SM_KPM = 1
     E2SM_RC = 2
+    E2SM_CCC = 3
 
 
 class SubscriptionWrapper:
@@ -119,6 +121,7 @@ class xAppBase:
         self._link.on_indication = self._inbox.put
         self.e2sm_kpm = e2sm_kpm_module(self)
         self.e2sm_rc = e2sm_rc_module(self)
+        self.e2sm_ccc = e2sm_ccc_module(self)
 
     @staticmethod
     def _load_config(config) -> dict:
@@ -178,6 +181,8 @@ class xAppBase:
                 hdr, msg = self.e2sm_kpm.unpack_ric_indication(hdr, msg)
             elif sub.e2sm_type == e2sm_types.E2SM_RC:
                 hdr, msg = self.e2sm_rc.unpack_ric_indication(hdr, msg)
+            elif sub.e2sm_type == e2sm_types.E2SM_CCC:
+                hdr, msg = self.e2sm_ccc.unpack_ric_indication(hdr, msg)
             sub.callback_func(ind["node"], ind["sub"], hdr, msg)
         except Exception:
             self.log.exception("subscription callback failed")
@@ -498,3 +503,108 @@ class e2sm_rc_module:
         """Decoded as by :func:`uric.codec.rc.decode_indication` (header, full dict)."""
         d = R.decode_indication(header, message)
         return d["header"], d
+
+
+class e2sm_ccc_module:
+    """E2SM-CCC helper (``self.e2sm_ccc``), same API as the srsRAN oran-sc-ric framework.
+
+    E2SM-CCC messages are JSON documents (see :mod:`uric.codec.ccc`). Unlike the
+    srsRAN framework, the RAN function ID and the controlled cell are taken from
+    the E2 node capabilities when not given.
+    """
+
+    #: defaults of the srsRAN oran-sc-ric framework, used when the node advertises no cell
+    DEFAULT_MCC = "001"
+    DEFAULT_MNC = "01"
+    DEFAULT_NR_CELL_ID = "00066C000"
+
+    def __init__(self, parent: xAppBase):
+        self.parent = parent
+        self.ran_func_id: Optional[int] = None
+
+    def set_ran_func_id(self, ran_func_id: int) -> None:
+        self.ran_func_id = ran_func_id
+
+    def _rf(self, e2_node_id: str) -> int:
+        return self.ran_func_id if self.ran_func_id is not None else \
+            self.parent._ran_function(e2_node_id, "CCC")["id"]
+
+    # capabilities ---------------------------------------------------------------
+
+    def get_capabilities(self, e2_node_id: str) -> dict:
+        return self.parent._ran_function(e2_node_id, "CCC").get("capabilities") or {}
+
+    def get_cells(self, e2_node_id: str) -> list[dict]:
+        """Cells advertised by the node: ``[{"mcc", "mnc", "nr_cell_identity", "structures": [names]}]``."""
+        cells = []
+        for c in self.get_capabilities(e2_node_id).get("cells", []):
+            plmn = (c.get("cell_global_id") or {}).get("plmnIdentity") or {}
+            cells.append({"mcc": plmn.get("mcc"), "mnc": plmn.get("mnc"), "nr_cell_identity": c.get("nr_cell_identity"),
+                          "structures": [s["name"] for s in c.get("structures", [])]})
+        return cells
+
+    def get_node_structures(self, e2_node_id: str) -> list[str]:
+        """Node level RAN configuration structures advertised by the node."""
+        return [s["name"] for s in self.get_capabilities(e2_node_id).get("node_structures", [])]
+
+    # generic control ----------------------------------------------------------
+
+    def send_control_request(self, e2_node_id: str, control_header: Any, control_msg: Any,
+                             ack_request: int = 1) -> dict:
+        """RIC control request with an E2SM-CCC header and message, given as JSON
+        serializable objects (or already encoded bytes). Returns ``{"success", "cause", "outcome"}``."""
+        hdr = control_header if isinstance(control_header, (bytes, bytearray)) else C.encode(control_header)
+        msg = control_msg if isinstance(control_msg, (bytes, bytearray)) else C.encode(control_msg)
+        return self.parent.send_control_request(e2_node_id, self._rf(e2_node_id), bytes(hdr), bytes(msg),
+                                                ack_request)
+
+    def _default_cell(self, e2_node_id: str, structure: str) -> tuple[str, str, str]:
+        try:
+            cells = self.get_cells(e2_node_id)
+        except RICError:
+            cells = []
+        for c in [c for c in cells if structure in c["structures"]] + cells:
+            if c["mcc"] and c["mnc"] and c["nr_cell_identity"]:
+                return c["mcc"], c["mnc"], c["nr_cell_identity"]
+        return self.DEFAULT_MCC, self.DEFAULT_MNC, self.DEFAULT_NR_CELL_ID
+
+    # OSC framework compatible helpers ------------------------------------------
+
+    def send_control_request_style_2_o_rrm_policy_ratio(self, e2_node_id, min_prb_ratio, max_prb_ratio,
+                                                        dedicated_prb_ratio, ack_request=1, *, mcc=None, mnc=None,
+                                                        nr_cell_id=None, sst=1, sd=None):
+        """Cell level control (style 2) of the ``O-RRMPolicyRatio`` of slice ``sst``.
+
+        Ratios are in percent and clamped to 0..100. The cell (``mcc``, ``mnc``,
+        ``nr_cell_id``: int or 9 hex digits) defaults to the first cell the node
+        advertises for ``O-RRMPolicyRatio``.
+        """
+        clamp = lambda v: max(0, min(100, int(v)))  # noqa: E731
+        mn, mx, ded = clamp(min_prb_ratio), clamp(max_prb_ratio), clamp(dedicated_prb_ratio)
+        if mx < mn:
+            self.parent.log.error("E2SM-CCC Control Request - Slice Level PRB Quota: max_prb_ratio (%d) cannot "
+                                  "be smaller than min_prb_ratio (%d)", mx, mn)
+            return None
+        if mcc is None or mnc is None or nr_cell_id is None:
+            d_mcc, d_mnc, d_cell = self._default_cell(e2_node_id, C.O_RRM_POLICY_RATIO)
+            mcc, mnc, nr_cell_id = mcc or d_mcc, mnc or d_mnc, nr_cell_id if nr_cell_id is not None else d_cell
+        hdr, msg = C.o_rrm_policy_ratio_control(mcc, mnc, nr_cell_id, sst, mn, mx, ded, sd)
+        return self.send_control_request(e2_node_id, hdr, msg, ack_request)
+
+    control_o_rrm_policy_ratio = send_control_request_style_2_o_rrm_policy_ratio
+
+    # report service ---------------------------------------------------------------
+
+    def subscribe_report_service(self, e2_node_id: str, event_trigger_def: Any, action_def: Any,
+                                 indication_callback: Callable, style: Optional[int] = None):
+        """Generic E2SM-CCC REPORT subscription with JSON event trigger / action definitions
+        (see :func:`uric.codec.ccc.event_trigger` and :func:`uric.codec.ccc.action_definition`)."""
+        et = event_trigger_def if isinstance(event_trigger_def, (bytes, bytearray)) else C.encode(event_trigger_def)
+        ad = action_def if isinstance(action_def, (bytes, bytearray)) else C.encode(action_def)
+        return self.parent.subscribe(e2_node_id, self._rf(e2_node_id), bytes(et), bytes(ad), indication_callback,
+                                     e2sm_types.E2SM_CCC, {"sm": "CCC", "style": style})
+
+    def unpack_ric_indication(self, header: bytes, message: bytes):
+        """JSON decoded (header, message)."""
+        d = C.decode_indication(header, message)
+        return d["header"], d["message"]

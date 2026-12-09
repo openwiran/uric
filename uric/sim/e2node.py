@@ -10,6 +10,7 @@ Supported:
 * RC report style 4 (UE information, indication format 4) on UE events
 * RC control style 2 / action 6 (slice level PRB quota)
 * RC control style 3 / action 1 (handover)
+* CCC control style 2 (cell configuration): ``O-RRMPolicyRatio`` slice PRB quotas
 * RIC subscription delete, service query, reset, E2 removal
 """
 
@@ -24,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from ..codec import e2ap, kpm, rc
+from ..codec import ccc, e2ap, kpm, rc
 from ..codec.asn import CodecError
 from ..codec.e2ap import E2APMessage, cause
 from ..codec.e2sm import describe_cgi, gnb_ueid, nr_cgi, ue_key
@@ -34,6 +35,11 @@ log = logging.getLogger("uric.sim")
 
 KPM_RAN_FUNCTION_ID = 2
 RC_RAN_FUNCTION_ID = 3
+CCC_RAN_FUNCTION_ID = 4
+
+#: attributes of the O-RRMPolicyRatio RAN configuration structure (3GPP TS 28.541)
+O_RRM_POLICY_RATIO_ATTRIBUTES = ["resourceType", "rRMPolicyMemberList", "rRMPolicyMaxRatio",
+                                 "rRMPolicyMinRatio", "rRMPolicyDedicatedRatio"]
 
 NODE_METRICS = ["DRB.UEThpDl", "DRB.UEThpUl", "RRU.PrbTotDl", "RRU.PrbTotUl",
                 "RRU.PrbAvailDl", "RRC.ConnMean", "DRB.RlcSduDelayDl"]
@@ -235,7 +241,26 @@ class SimE2Node:
              "ranFunctionRevision": 1, "ranFunctionOID": kpm.OID},
             {"ranFunctionID": RC_RAN_FUNCTION_ID, "ranFunctionDefinition": rc_def,
              "ranFunctionRevision": 1, "ranFunctionOID": rc.OID},
+            {"ranFunctionID": CCC_RAN_FUNCTION_ID, "ranFunctionDefinition": self.ccc_ran_function_definition(),
+             "ranFunctionRevision": 1, "ranFunctionOID": ccc.OID},
         ]
+
+    def _ccc_cell_id(self, cell: SimCell) -> dict:
+        return ccc.cell_global_id(cell.plmn[:3], cell.plmn[3:], cell.nci)
+
+    def ccc_ran_function_definition(self) -> bytes:
+        attrs = lambda names: [{"attributeName": n} for n in names]  # noqa: E731
+        return ccc.ran_function_definition(
+            {"ranFunctionShortName": ccc.SHORT_NAME, "ranFunctionE2SmOid": ccc.OID,
+             "ranFunctionDescription": "Cell Configuration and Control", "ranFunctionInstance": 1},
+            node_structures=[{"ranConfigurationStructureName": "O-GNBDUFunction",
+                              "listOfSupportedAttributes": attrs(["gnbId", "gnbIdLength", "gnbDuId"])}],
+            cells=[{"cellGlobalId": self._ccc_cell_id(c),
+                    "listOfSupportedCellLevelRANConfigurationStructures": [
+                        {"ranConfigurationStructureName": ccc.O_RRM_POLICY_RATIO,
+                         "listOfSupportedAttributes": attrs(O_RRM_POLICY_RATIO_ATTRIBUTES)}]}
+                   for c in self.cells],
+            control_styles=[{"styleType": 2, "styleName": ccc.CONTROL_STYLES[2]}])
 
     def setup_request(self) -> bytes:
         return e2ap.encode("E2setupRequest", {
@@ -506,6 +531,8 @@ class SimE2Node:
         async def fail(c):
             await self._send("RICcontrolFailure", {**base, "Cause": c})
 
+        if msg["RANfunctionID"] == CCC_RAN_FUNCTION_ID:
+            return await self._on_ccc_control(msg, base, want_ack)
         if msg["RANfunctionID"] != RC_RAN_FUNCTION_ID:
             return await fail(cause("ricRequest", "ran-function-id-invalid"))
         try:
@@ -554,6 +581,61 @@ class SimE2Node:
             return await fail(cause("ricRequest", "action-not-supported"))
         if want_ack:
             await self._send("RICcontrolAcknowledge", {**base, "RICcontrolOutcome": rc.control_outcome(outcome)})
+
+    async def _on_ccc_control(self, msg: E2APMessage, base: dict, want_ack: bool) -> None:
+        """E2SM-CCC control style 2: apply ``O-RRMPolicyRatio`` to the slice quotas."""
+        async def fail(c, outcome=None):
+            await self._send("RICcontrolFailure", {**base, "Cause": c, "RICcontrolOutcome": outcome})
+
+        try:
+            hdr = ccc.decode_control_header(msg["RICcontrolHeader"])
+            body = ccc.decode_control_message(msg["RICcontrolMessage"])
+        except CodecError:
+            return await fail(cause("ricRequest", "control-message-invalid"))
+        self.controls.append({"sm": "CCC", "style": hdr["style"], "action": None, "params": body["body"],
+                              "ue": None, "ts": time.time()})
+        if hdr["style"] != 2 or not body["cells"]:
+            return await fail(cause("ricRequest", "action-not-supported"))
+        out_cells, applied = [], 0
+        for item in body["cells"]:
+            cgi = item.get("cellGlobalId") or {}
+            try:
+                nci = int(str(cgi.get("nRCellIdentity")), 16)
+            except ValueError:
+                nci = -1
+            cell = next((c for c in self.cells if c.nci == nci), None)
+            accepted, failed = [], []
+            for struct in item.get("listOfConfigurationStructures", []):
+                name = struct.get("ranConfigurationStructureName")
+                new = (struct.get("newValuesOfAttributes") or {}).get("ranConfigurationStructure") or {}
+                if cell is None or name != ccc.O_RRM_POLICY_RATIO:
+                    failed.append({"ranConfigurationStructureName": name,
+                                   "cause": "unknown cell" if cell is None else "structure not supported"})
+                    continue
+                try:
+                    old = {}
+                    for member in new["rRMPolicyMemberList"]:
+                        sst = int(member["snssai"]["sst"])
+                        q = self.slice_quota.get(sst, {"min": 0, "max": 100, "dedicated": 0})
+                        old = {"rRMPolicyMinRatio": q["min"], "rRMPolicyMaxRatio": q["max"],
+                               "rRMPolicyDedicatedRatio": q["dedicated"]}
+                        self.slice_quota[sst] = {"min": int(new.get("rRMPolicyMinRatio", 0)),
+                                                 "max": int(new.get("rRMPolicyMaxRatio", 100)),
+                                                 "dedicated": int(new.get("rRMPolicyDedicatedRatio", 0))}
+                except (KeyError, TypeError, ValueError):
+                    failed.append({"ranConfigurationStructureName": name, "cause": "invalid attributes"})
+                    continue
+                applied += 1
+                accepted.append({"ranConfigurationStructureName": name,
+                                 "oldValuesOfAttributes": {"ranConfigurationStructure": old},
+                                 "currentValuesOfAttributes": {"ranConfigurationStructure": new}})
+            out_cells.append(ccc.outcome_cell(cgi, accepted, failed))
+        outcome = ccc.control_outcome(out_cells, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        if not applied:
+            return await fail(cause("ricRequest", "control-message-invalid"), outcome)
+        log.info("%s: CCC O-RRMPolicyRatio, slice PRB quota now %s", self.name, self.slice_quota)
+        if want_ack:
+            await self._send("RICcontrolAcknowledge", {**base, "RICcontrolOutcome": outcome})
 
     # ---------------------------------------------------------------- model loop
 

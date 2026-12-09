@@ -86,7 +86,7 @@ class TestEndToEnd(unittest.IsolatedAsyncioTestCase):
 
     async def test_setup_and_capabilities(self):
         node = self.ric.nodes["gnb_00101_a00"]
-        self.assertEqual({f.service_model for f in node.ran_functions.values()}, {"KPM", "RC"})
+        self.assertEqual({f.service_model for f in node.ran_functions.values()}, {"KPM", "RC", "CCC"})
         kpm = node.function("KPM").capabilities
         self.assertEqual([s["type"] for s in kpm["report_styles"]], [1, 2, 3, 4, 5])
         rcc = node.function("RC").capabilities

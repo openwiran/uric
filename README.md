@@ -5,6 +5,7 @@ uric is a near-real-time RAN Intelligent Controller that follows the O-RAN WG3 s
 * **E2AP** (v3+ ASN.1, as shipped by pycrate) over **SCTP** (port 36421, PPID 70)
 * **E2SM-KPM v03.00** — every report style (1–5) and every indication format (1–3)
 * **E2SM-RC v01.03** — control (format 1 header/message, outcome decoding), report subscriptions, insert replies, and full RAN function definition decoding
+* **E2SM-CCC** (Cell Configuration and Control, JSON encoded) — cell- and node-level control (including `O-RRMPolicyRatio`), report subscriptions, and RAN function definition decoding
 * support for **many E2 nodes and many UEs**, with a UE registry built from KPM and RC reports
 * an offline **web dashboard** that shows nodes, their KPM/RC capabilities, UEs, subscriptions, xApps and live events
 * an **xApp SDK** modelled on the OSC / srsRAN `oran-sc-ric` Python framework (`xAppBase`, `e2sm_kpm`, `e2sm_rc`). An xApp can run as a **separate process** or **inside the RIC**, and can be shipped as an ordinary **Python package** found through entry points
@@ -192,8 +193,30 @@ Callbacks are called as `callback(e2_agent_id, subscription_id, indication_hdr, 
 | `send_control_request(e2_node_id, ue_id, style, action, ran_parameters)` | any control action. `ran_parameters` is a `{id: value}` tree: a dict is a STRUCTURE, a list is a LIST, `Key(v)` sets the key flag |
 | `subscribe_report_service_style_4(e2_node_id, cb)`, `get_control_styles(node)` | UE information reports, and node capabilities |
 
+| `self.e2sm_ccc` | |
+|---|---|
+| `control_o_rrm_policy_ratio(e2_node_id, min_prb_ratio, max_prb_ratio, dedicated_prb_ratio, ack_request=1, *, mcc, mnc, nr_cell_id, sst=1, sd=None)` | cell-level control (style 2) of the `O-RRMPolicyRatio` structure. Alias: `send_control_request_style_2_o_rrm_policy_ratio` |
+| `send_control_request(e2_node_id, control_header, control_msg, ack_request=1)` | any E2SM-CCC control, with the header and message given as JSON-serializable objects |
+| `subscribe_report_service(e2_node_id, event_trigger_def, action_def, cb)` | E2SM-CCC report subscription (JSON definitions) |
+| `get_capabilities(node)`, `get_cells(node)`, `get_node_structures(node)`, `set_ran_func_id(id)` | node capabilities. The RAN function ID is detected automatically |
+
+E2SM-CCC messages are JSON documents, not ASN.1. With the same values, `control_o_rrm_policy_ratio` produces exactly
+the same bytes as the srsRAN framework. The cell (`mcc`, `mnc`, `nr_cell_id`) defaults to the first cell the node
+advertises for `O-RRMPolicyRatio`. srsRAN hard-codes PLMN 001/01 and cell `00066C000` instead, and uric falls back to
+those only when the node advertises no cell. Indications of CCC subscriptions reach the callback already JSON-decoded.
+
 A UE identifier can be a UE key (`"gNB-UEID:7"`, as returned by `extract_meas_data` and `get_ues`), a UEID CHOICE
 tuple, or an integer. An integer is looked up in the RIC UE registry.
+
+The package includes a port of srsRAN's `simple_ccc_xapp.py`,
+[uric/xapps/simple_ccc_xapp.py](uric/xapps/simple_ccc_xapp.py). Every 5 s it moves the `O-RRMPolicyRatio` max PRB
+ratio through 25, 50, 75 and 100 % (min 10 %, dedicated 100 %). Without `e2_node_id`, it controls every node that
+supports E2SM-CCC:
+
+```bash
+uric --xapp uric.xapps.simple_ccc_xapp                                    # inside the RIC
+python -m uric.xapps.simple_ccc_xapp --ric 127.0.0.1:4560 --e2_node_id gnb_00101_e00   # as a separate process
+```
 
 How uric differs from the OSC framework:
 

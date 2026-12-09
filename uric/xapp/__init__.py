@@ -9,7 +9,7 @@ entry point, or ``uric --xapp mypkg.module:MyXapp``).
 
 from ..codec.rc import Key
 from ..core.ric import RICError
-from .xappbase import SubscriptionWrapper, e2sm_kpm_module, e2sm_rc_module, e2sm_types, xAppBase
+from .xappbase import SubscriptionWrapper, e2sm_ccc_module, e2sm_kpm_module, e2sm_rc_module, e2sm_types, xAppBase
 
-__all__ = ["xAppBase", "e2sm_types", "e2sm_kpm_module", "e2sm_rc_module", "SubscriptionWrapper",
+__all__ = ["xAppBase", "e2sm_types", "e2sm_kpm_module", "e2sm_rc_module", "e2sm_ccc_module", "SubscriptionWrapper",
            "RICError", "Key"]

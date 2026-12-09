@@ -18,6 +18,8 @@
   --kpm-soft: #efe6ff;
   --rc: #bf3989;
   --rc-soft: #ffe5f3;
+  --ccc: #0e7c86;
+  --ccc-soft: #d9f4f5;
   --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -44,6 +46,8 @@
   --kpm-soft: #241a3a;
   --rc: #e86bb5;
   --rc-soft: #3a1430;
+  --ccc: #4fc8d1;
+  --ccc-soft: #10303a;
   --shadow: none;
 }
 @media (prefers-color-scheme: dark) {
@@ -67,6 +71,8 @@
     --kpm-soft: #241a3a;
     --rc: #e86bb5;
     --rc-soft: #3a1430;
+    --ccc: #4fc8d1;
+    --ccc-soft: #10303a;
     --shadow: none;
   }
 }
@@ -154,6 +160,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .b-muted { background: var(--panel-2); color: var(--muted); }
 .b-kpm { background: var(--kpm-soft); color: var(--kpm); }
 .b-rc { background: var(--rc-soft); color: var(--rc); }
+.b-ccc { background: var(--ccc-soft); color: var(--ccc); }
 .b-accent { background: var(--accent-soft); color: var(--accent); }
 .chips { display: flex; flex-wrap: wrap; gap: 5px; }
 .chip { font-family: var(--mono); font-size: 11.5px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; }

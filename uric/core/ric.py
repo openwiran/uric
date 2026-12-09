@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 
-from ..codec import e2ap, kpm, rc
+from ..codec import ccc, e2ap, kpm, rc
 from ..codec.asn import CodecError, to_jsonable
 from ..codec.e2ap import E2APMessage, cause, cause_str, global_node_key
 from . import events as ev
@@ -533,6 +533,8 @@ class NearRTRIC:
             elif sub.service_model == "RC":
                 ind.decoded = rc.decode_indication(ind.header, ind.message)
                 self._update_from_rc(node, ind.decoded)
+            elif sub.service_model == "CCC":
+                ind.decoded = ccc.decode_indication(ind.header, ind.message)
         except CodecError as exc:
             log.warning("cannot decode %s indication from %s: %s", sub.service_model, node.id, exc)
         self.events.emit(ev.INDICATION, {"node_id": node.id, "subscription": sub.id,
@@ -620,9 +622,9 @@ class NearRTRIC:
         resp = await self._request(node, (node_id, "ctrl", req, inst), "RICcontrolRequest", ies, timeout)
         outcome = resp.get("RICcontrolOutcome")
         decoded = None
-        if outcome and f.service_model == "RC":
+        if outcome and f.service_model in ("RC", "CCC"):
             try:
-                decoded = rc.decode_control_outcome(outcome)
+                decoded = (rc if f.service_model == "RC" else ccc).decode_control_outcome(outcome)
             except CodecError:
                 decoded = None
         res = ControlResult(node_id, ran_function_id, resp.name == "RICcontrolAcknowledge",

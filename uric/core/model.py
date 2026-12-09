@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from ..codec import kpm, rc
+from ..codec import ccc, kpm, rc
 from ..codec.asn import CodecError, to_jsonable
 from ..codec.e2ap import describe_global_node_id
 from ..codec.e2sm import describe_cgi, describe_ueid
@@ -41,8 +41,11 @@ class RANFunction:
             attempts.append(("KPM", kpm.decode_ran_function))
         if rc.is_rc(self.oid):
             attempts.append(("RC", rc.decode_ran_function))
-        if not attempts:  # unknown OID: try both
-            attempts = [("KPM", kpm.decode_ran_function), ("RC", rc.decode_ran_function)]
+        if ccc.is_ccc(self.oid):
+            attempts.append(("CCC", ccc.decode_ran_function))
+        if not attempts:  # unknown OID: try every service model
+            attempts = [("KPM", kpm.decode_ran_function), ("RC", rc.decode_ran_function),
+                        ("CCC", ccc.decode_ran_function)]
         for sm, fn in attempts:
             try:
                 caps = fn(self.definition)

@@ -33,7 +33,7 @@
   };
   const time = (ts) => new Date(ts * 1000).toLocaleTimeString();
   const hex = (n, w) => (n == null ? "–" : Number(n).toString(16).padStart(w || 1, "0"));
-  const smBadge = (sm) => `<span class="badge ${sm === "KPM" ? "b-kpm" : sm === "RC" ? "b-rc" : "b-muted"}">${esc(sm)}</span>`;
+  const smBadge = (sm) => `<span class="badge ${{ KPM: "b-kpm", RC: "b-rc", CCC: "b-ccc" }[sm] || "b-muted"}">${esc(sm)}</span>`;
   const stateBadge = (s) => {
     const cls = { active: "b-ok", running: "b-ok", pending: "b-warn", deleting: "b-warn", stopping: "b-warn",
       loaded: "b-accent", available: "b-muted", stopped: "b-muted", deleted: "b-muted", failed: "b-err" }[s] || "b-muted";
@@ -285,6 +285,7 @@
   function nodeCard(n) {
     const kpm = n.ran_functions.find((f) => f.service_model === "KPM");
     const rc = n.ran_functions.find((f) => f.service_model === "RC");
+    const ccc = n.ran_functions.find((f) => f.service_model === "CCC");
     const nMetrics = kpm && kpm.capabilities ? new Set(kpm.capabilities.report_styles.flatMap((s) => s.metrics.map((m) => m.name))).size : 0;
     const nCtrl = rc && rc.capabilities ? rc.capabilities.control_styles.reduce((a, s) => a + s.actions.length, 0) : 0;
     return `<div class="panel node-card" data-href="#/nodes/${encodeURIComponent(n.id)}">
@@ -296,7 +297,8 @@
         ${n.ran_functions.map((f) => `${smBadge(f.service_model)}<span class="muted">#${f.id}</span>`).join(" ")}
       </div>
       <div class="row">${kpm ? `<span>KPM: ${kpm.capabilities ? kpm.capabilities.report_styles.length : 0} report styles, ${nMetrics} metrics</span>` : ""}
-        ${rc ? `<span>RC: ${rc.capabilities ? rc.capabilities.control_styles.length : 0} control styles, ${nCtrl} actions</span>` : ""}</div>
+        ${rc ? `<span>RC: ${rc.capabilities ? rc.capabilities.control_styles.length : 0} control styles, ${nCtrl} actions</span>` : ""}
+        ${ccc ? `<span>CCC: ${ccc.capabilities ? ccc.capabilities.cells.length : 0} cells, ${ccc.capabilities ? ccc.capabilities.control_styles.length : 0} control styles</span>` : ""}</div>
     </div>`;
   }
 
@@ -355,6 +357,7 @@
     let body;
     if (!c) body = `<div class="empty">Service model not recognised${f.error ? ": " + esc(f.error) : ""} (definition ${f.definition_len} bytes)</div>`;
     else if (f.service_model === "KPM") body = kpmCaps(c, f.id);
+    else if (f.service_model === "CCC") body = cccCaps(c, f.id);
     else body = rcCaps(c, f.id);
     return `<div class="fn"><div class="fn-head">${smBadge(f.service_model)}
       <span class="t">RAN function ${f.id}${name.short_name ? " · " + esc(name.short_name) : ""}</span>
@@ -386,6 +389,27 @@
       const d = p.definition;
       return `<li><span class="pid">${esc(p.id)}</span>${esc(p.name)}${d ? ` <span class="badge b-muted">${esc(d.kind)}</span>${paramTree(d.params, true)}` : ""}</li>`;
     }).join("")}</ul>`;
+  }
+
+  function cccStructures(list) {
+    if (!list || !list.length) return '<div class="muted">none</div>';
+    return `<table><thead><tr><th>RAN configuration structure</th><th>Supported attributes</th></tr></thead><tbody>
+      ${list.map((s) => `<tr><td class="mono">${esc(s.name)}</td>
+        <td><div class="chips">${(s.attributes || []).map((a) => `<span class="chip">${esc(a)}</span>`).join("") || '<span class="muted">–</span>'}</div></td></tr>`).join("")}
+      </tbody></table>`;
+  }
+
+  function cccCaps(c, fid) {
+    const cells = (c.cells || []).map((cell) => `<div class="style-block"><div class="sh"><b>Cell</b>
+        <span class="mono">NR CI ${esc(cell.nr_cell_identity)}</span><span class="fmt">PLMN ${esc(cell.plmn)}</span>
+        <span class="badge b-muted">${(cell.structures || []).length} structures</span></div>
+      <div class="sb">${cccStructures(cell.structures)}</div></div>`).join("");
+    const styles = (list) => stylesTable(list, []);
+    return `<h3>Node level configuration structures</h3>${cccStructures(c.node_structures)}
+      <h3>Cells and cell level configuration structures</h3>${cells || '<div class="muted">none</div>'}
+      <h3>Control styles</h3>${styles(c.control_styles)}
+      <h3>Report styles</h3>${styles(c.report_styles)}
+      <h3>Event trigger styles</h3>${styles(c.event_trigger_styles)}`;
   }
 
   function rcCaps(c, fid) {
