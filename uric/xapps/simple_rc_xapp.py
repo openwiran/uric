@@ -1,11 +1,14 @@
-"""PRB Quota.
+"""Simple RC xApp (port of srsRAN oran-sc-ric ``simple_rc_xapp.py``).
 
-For every E2 node it cycles the max PRB quota assigned to the
-associated UEs.
+Every ``step_period`` seconds (default 5) it sends an E2SM-RC control request
+cycling the max PRB ratio through 30, 50, 70 and 100 % (min 10 %, dedicated
+100 %).
 
-It runs inside the RIC (not started by default) or standalone::
+The target is every UEs at every connected E2 node that supports E2SM-RC; 
 
-    python -m uric.xapps.prb_quota --ric 127.0.0.1:4560
+It runs inside the RIC (``uric --xapp uric.xapps.simple_rc_xapp``) or standalone::
+
+    python -m uric.xapps.simple_rc_xapp --ric 127.0.0.1:4560 
 """
 
 import argparse
