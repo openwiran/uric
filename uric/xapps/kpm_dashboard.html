@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uric KPM dashboard</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f6feb'/%3E%3Cpath d='M6 21l6-8 5 5 9-11' stroke='%23fff' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+<script>
+  // Apply the saved theme before the first paint (no flash of the wrong theme).
+  try {
+    var t = localStorage.getItem("uric.theme");
+    if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+  } catch (e) { /* storage unavailable: follow the OS ("auto") */ }
+</script>
+<style>
+/* Same look as the uric dashboard (uric/dashboard/style.css). */
+:root {
+  color-scheme: light;
+  --bg: #f5f7fa; --panel: #ffffff; --panel-2: #f0f3f7; --border: #dde3ea; --text: #1c2430; --muted: #5d6b7c;
+  --accent: #1f6feb; --accent-soft: #e3edfd; --ok: #1a7f37; --ok-soft: #dcf5e3; --warn: #9a6700; --warn-soft: #fff4d4;
+  --err: #cf222e; --err-soft: #ffe3e3; --kpm: #8250df; --kpm-soft: #efe6ff; --rc: #bf3989; --rc-soft: #ffe5f3;
+  --grid: #e8ecf1; --axis: #c3cbd5;
+  --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .08);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0e1116; --panel: #161b22; --panel-2: #1c222b; --border: #2b333e; --text: #e6edf3; --muted: #8b98a8;
+  --accent: #4c8dff; --accent-soft: #15233d; --ok: #3fb950; --ok-soft: #12291a; --warn: #d29922; --warn-soft: #2d2410;
+  --err: #f85149; --err-soft: #3a1414; --kpm: #a57bf5; --kpm-soft: #241a3a; --rc: #e86bb5; --rc-soft: #3a1430;
+  --grid: #232a34; --axis: #414b58; --shadow: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0e1116; --panel: #161b22; --panel-2: #1c222b; --border: #2b333e; --text: #e6edf3; --muted: #8b98a8;
+    --accent: #4c8dff; --accent-soft: #15233d; --ok: #3fb950; --ok-soft: #12291a; --warn: #d29922; --warn-soft: #2d2410;
+    --err: #f85149; --err-soft: #3a1414; --kpm: #a57bf5; --kpm-soft: #241a3a; --rc: #e86bb5; --rc-soft: #3a1430;
+    --grid: #232a34; --axis: #414b58; --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+[hidden] { display: none !important; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code, .mono { font-family: var(--mono); font-size: 12.5px; }
+
+/* top bar */
+.topbar {
+  position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 24px;
+  padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 170px; }
+.brand-name { font-weight: 700; font-size: 17px; letter-spacing: .2px; }
+.brand-sub { color: var(--muted); font-size: 11.5px; }
+.tabs { display: flex; gap: 4px; flex: 1; flex-wrap: wrap; }
+.tabs a {
+  color: var(--muted); padding: 7px 12px; border-radius: 7px; font-weight: 500;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.tabs a:hover { background: var(--panel-2); text-decoration: none; color: var(--text); }
+.tabs a.active { background: var(--accent-soft); color: var(--accent); }
+.count {
+  background: var(--panel-2); color: var(--muted); border-radius: 10px; padding: 0 7px;
+  font-size: 11.5px; font-weight: 600; min-width: 20px; text-align: center;
+}
+.tabs a.active .count { background: var(--accent); color: #fff; }
+.status { display: flex; align-items: center; gap: 12px; }
+.meta { color: var(--muted); font-size: 12px; }
+.theme-toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; padding: 2px; background: var(--panel-2); }
+.theme-toggle button {
+  display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 24px; padding: 0;
+  border: none; border-radius: 6px; background: transparent; color: var(--muted);
+}
+.theme-toggle button:hover { color: var(--text); background: transparent; }
+.theme-toggle button[aria-pressed="true"] { background: var(--panel); color: var(--accent); box-shadow: var(--shadow); }
+.theme-toggle svg { width: 15px; height: 15px; }
+
+.view { padding: 20px; max-width: 1500px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h1.mono { font-size: 18px; }
+h2 { font-size: 15px; margin: 0; }
+.sub { color: var(--muted); }
+.page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+.back { display: inline-block; margin-bottom: 10px; }
+.gap { margin-top: 16px; }
+
+/* panels */
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat { padding: 14px 16px; }
+.stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; }
+.stat .value { font-size: 26px; font-weight: 650; margin-top: 2px; }
+.stat .hint { color: var(--muted); font-size: 12px; }
+.notice { padding: 10px 16px; margin-bottom: 16px; background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+
+/* tables */
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; letter-spacing: .2px; background: var(--panel-2); white-space: nowrap; }
+tr:last-child td { border-bottom: none; }
+tbody tr.clickable { cursor: pointer; }
+tbody tr.clickable:hover { background: var(--panel-2); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td .mono, td.mono { white-space: nowrap; }
+.table-wrap { overflow-x: auto; }
+.samples { max-height: 70vh; overflow: auto; }
+.samples th { position: sticky; top: 0; }
+.empty { color: var(--muted); padding: 22px; text-align: center; }
+.muted { color: var(--muted); }
+
+/* badges, chips, buttons */
+.badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.b-ok { background: var(--ok-soft); color: var(--ok); }
+.b-warn { background: var(--warn-soft); color: var(--warn); }
+.b-err { background: var(--err-soft); color: var(--err); }
+.b-muted { background: var(--panel-2); color: var(--muted); }
+.b-kpm { background: var(--kpm-soft); color: var(--kpm); }
+.b-rc { background: var(--rc-soft); color: var(--rc); }
+.chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.chip { font-family: var(--mono); font-size: 11.5px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; padding: 1px 7px; }
+.pill { padding: 3px 10px; border-radius: 12px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pill-on { background: var(--ok-soft); color: var(--ok); }
+.pill-off { background: var(--err-soft); color: var(--err); }
+button, .btn {
+  font: inherit; font-weight: 500; border: 1px solid var(--border); background: var(--panel); color: var(--text);
+  padding: 5px 12px; border-radius: 7px; cursor: pointer; display: inline-block; white-space: nowrap;
+}
+button:hover, .btn:hover { background: var(--panel-2); text-decoration: none; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn.small { padding: 2px 8px; font-size: 12px; color: var(--muted); }
+.btn.small:hover { color: var(--text); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+input, select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 5px 9px; }
+.filters { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.toolbar { margin-bottom: 16px; }
+.toolbar .spacer { flex: 1; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; padding: 2px; background: var(--panel-2); }
+.seg button { border: none; background: transparent; color: var(--muted); padding: 3px 11px; border-radius: 6px; }
+.seg button[aria-pressed="true"] { background: var(--panel); color: var(--accent); box-shadow: var(--shadow); }
+
+/* node cards */
+.node-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 16px; }
+.node-card { display: block; padding: 14px 16px; color: inherit; transition: border-color .15s; }
+.node-card:hover { border-color: var(--accent); text-decoration: none; }
+.node-card .title { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.node-card .name { font-family: var(--mono); font-weight: 600; font-size: 13.5px; }
+.node-card .row { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+.node-card .kpis { display: grid; grid-template-columns: 1fr max-content; gap: 3px 12px; margin-top: 10px; }
+.node-card .kpis span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 8px; }
+.dot.on { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+.dot.off { background: var(--err); }
+
+/* charts */
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+.chart-card { min-width: 0; }
+.chart-card .panel-head { border-bottom: none; padding-bottom: 4px; align-items: flex-start; }
+.chart-card h2 { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere; }
+.chart-card .now { font-size: 22px; font-weight: 650; line-height: 1.25; }
+.chart-card .now small { font-size: 12px; font-weight: 400; color: var(--muted); }
+.chart-card .foot { display: flex; gap: 16px; padding: 4px 16px 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.plot { position: relative; height: 190px; margin: 0 12px; }
+.plot svg { display: block; width: 100%; height: 100%; border-radius: 4px; }
+.plot text { fill: var(--muted); font: 11px var(--sans); font-variant-numeric: tabular-nums; }
+.plot .gridline { stroke: var(--grid); }
+.plot .axis { stroke: var(--axis); }
+.plot .line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.plot .pt { fill: var(--accent); stroke: var(--panel); stroke-width: 2; }
+.plot .cross { stroke: var(--muted); }
+.tip {
+  position: absolute; top: 0; pointer-events: none; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 7px; box-shadow: 0 4px 12px rgba(16, 24, 40, .16); padding: 5px 9px; font-size: 12px; white-space: nowrap;
+}
+.tip b { font-size: 13px; }
+
+@media (max-width: 1000px) { .topbar { flex-wrap: wrap; gap: 10px; } }
+@media (max-width: 760px) { .tabs { order: 3; flex: 1 0 100%; } .view { padding: 12px; } .status .meta { display: none; } }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#1f6feb"/><path d="M6 21l6-8 5 5 9-11" stroke="#fff" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+    <div>
+      <div class="brand-name">uric</div>
+      <div class="brand-sub">KPM dashboard</div>
+    </div>
+  </div>
+  <nav class="tabs" id="tabs">
+    <a href="#/overview" data-view="overview">Overview</a>
+    <a href="#/nodes" data-view="nodes">E2 Nodes <span class="count" id="c-nodes">0</span></a>
+    <a href="#/ues" data-view="ues">UEs <span class="count" id="c-ues">0</span></a>
+  </nav>
+  <div class="status">
+    <span id="meta" class="meta"></span>
+    <span id="live" class="pill pill-off">offline</span>
+    <div class="theme-toggle" id="theme-toggle" role="group" aria-label="Color theme">
+      <button type="button" data-theme-choice="auto" title="Auto (follow the system)" aria-label="Auto theme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/></svg>
+      </button>
+      <button type="button" data-theme-choice="light" title="Light" aria-label="Light theme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3" fill="currentColor"/><g stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 1v1.6M8 13.4V15M1 8h1.6M13.4 8H15M3.05 3.05l1.13 1.13M11.82 11.82l1.13 1.13M3.05 12.95l1.13-1.13M11.82 4.18l1.13-1.13"/></g></svg>
+      </button>
+      <button type="button" data-theme-choice="dark" title="Dark" aria-label="Dark theme">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.6 10.2A6 6 0 0 1 5.8 2.4a6 6 0 1 0 7.8 7.8z" fill="currentColor"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main id="view" class="view"></main>
+<script>
+(function () {
+  "use strict";
+
+  const TABLE_ROWS = 300;
+  const state = {
+    info: null, nodes: [], ues: [], metrics: [], clockOffset: 0,   // server clock - browser clock, in seconds
+    ueFilter: "", ueNode: "", ueGone: false,
+    window: 300, mode: "graphs", frozenAt: null,                   // detail pages
+  };
+  const view = document.getElementById("view");
+  let detail = null;                                               // the open E2 node / UE page
+
+  // ------------------------------------------------------------ helpers
+  const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const enc = encodeURIComponent;
+  const fmt = (v, d = 2) => (typeof v === "number" ? v.toLocaleString(undefined, { maximumFractionDigits: d }) : "–");
+  const serverNow = () => Date.now() / 1000 + state.clockOffset;
+  const ago = (ts) => {
+    if (!ts) return "never";
+    const s = Math.max(0, serverNow() - ts);
+    if (s < 3) return "now";
+    if (s < 60) return Math.floor(s) + "s ago";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    return Math.floor(s / 3600) + "h ago";
+  };
+  const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
+  const hex = (n) => (n == null ? "–" : Number(n).toString(16));
+  const cellStr = (c) => (c ? `${esc(c.type.toUpperCase())} ${esc(c.plmn)}/${hex(c.nci != null ? c.nci : c.eci)}` : "–");
+  const nodeLabel = (n) => `${esc(n.info.type || "?")} ${esc(n.info.plmn || "")} id ${hex(n.info.nb_id)}`;
+  const unitOf = (name) => (state.metrics.find((m) => m.name === name) || {}).unit;
+  const badge = (on, yes, no) => `<span class="badge ${on ? "b-ok" : "b-muted"}">${on ? yes : no}</span>`;
+  const duration = (s) => (s >= 3600 ? +(s / 3600).toFixed(1) + " h" : s >= 60 ? +(s / 60).toFixed(1) + " min" : s + " s");
+
+  async function api(path) {
+    const r = await fetch("api/" + path);
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error(body.error || r.statusText), { status: r.status });
+    return body;
+  }
+
+  // ------------------------------------------------------------ data
+  async function refresh() {
+    try {
+      const [info, nodes, ues, metrics] = await Promise.all([api("info"), api("nodes"), api("ues"), api("metrics")]);
+      Object.assign(state, { info, nodes, ues, metrics, clockOffset: info.time - Date.now() / 1000 });
+      if (detail) await detail.load();
+      setLive(info.ric_connected ? "live" : "RIC offline");
+      document.getElementById("c-nodes").textContent = info.nodes;
+      document.getElementById("c-ues").textContent = info.ues;
+      document.getElementById("meta").textContent =
+        `v${info.version} · period ${info.period_ms} ms · history ${duration(info.history_s)}`;
+      render();
+    } catch (e) {
+      setLive("offline");
+    }
+  }
+  function setLive(text) {
+    const el = document.getElementById("live");
+    el.textContent = text;
+    el.className = "pill " + (text === "live" ? "pill-on" : "pill-off");
+    el.title = { live: "Connected to the xApp and to the RIC", offline: "The xApp does not answer",
+      "RIC offline": "The xApp lost the RIC: restart the xApp once the RIC is back" }[text];
+  }
+
+  // ------------------------------------------------------------ routing
+  function route() {
+    const parts = location.hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+    return [["nodes", "ues"].includes(parts[0]) ? parts[0] : "overview", parts[1]];
+  }
+  window.addEventListener("hashchange", async () => { await render(true); window.scrollTo(0, 0); });
+
+  async function render(navigated) {
+    const [page, id] = route();
+    document.querySelectorAll("#tabs a").forEach((a) => {
+      a.classList.toggle("active", a.dataset.view === page);
+      if (a.dataset.view === page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    });
+    if (id) {
+      if (!detail || detail.kind !== page || detail.id !== id) {
+        detail = new Detail(page, id);
+        const d = detail;
+        try { await d.load(); } catch (e) { setLive("offline"); }
+        if (detail !== d) return;                                  // the user went elsewhere meanwhile
+      }
+      detail.update();
+      return;
+    }
+    detail = null;
+    // Do not re-render under the user's hands, nor drop a text selection.
+    const ae = document.activeElement;
+    if (!navigated && ae && view.contains(ae) && /INPUT|SELECT/.test(ae.tagName) && ae.type !== "checkbox") {
+      const rows = document.getElementById("ue-rows");
+      if (rows) rows.innerHTML = uesTable(filteredUes());
+      return;
+    }
+    if (!navigated && String(getSelection())) return;
+    const wrap = view.querySelector(".table-wrap");
+    const left = !navigated && wrap ? wrap.scrollLeft : 0;
+    view.innerHTML = { overview: renderOverview, nodes: renderNodes, ues: renderUEs }[page]();
+    const wrap2 = view.querySelector(".table-wrap");
+    if (wrap2) wrap2.scrollLeft = left;
+    bindUEs();
+  }
+
+  view.addEventListener("click", (ev) => {
+    const row = ev.target.closest("tr[data-href]");
+    if (row && !ev.target.closest("a")) location.hash = row.dataset.href;
+  });
+
+  // ------------------------------------------------------------ overview
+  const stat = (l, v, h) => `<div class="panel stat"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="hint">${esc(h)}</div></div>`;
+
+  function renderOverview() {
+    const i = state.info;
+    if (!i) return `<div class="panel"><div class="empty">Loading…</div></div>`;
+    const active = i.subscriptions.filter((s) => s.state === "active").length;
+    const count = (scope) => state.metrics.filter((m) => m.scope === scope).length;
+    const skipped = Object.entries(i.uncollected);
+    return `<div class="page-head"><div><h1>Overview</h1><div class="sub">KPMs collected from every E2 node and UE</div></div>
+      <div class="filters"><a class="btn" href="api/nodes.csv" download>Export all node KPMs (CSV)</a>
+        <a class="btn" href="api/ues.csv" download>Export all UE KPMs (CSV)</a></div></div>
+    ${skipped.length ? `<div class="panel notice">Not collected, because only report style 3 (one value per condition, not per UE) offers them:
+      ${skipped.map(([n, m]) => `${esc(n)}: ${esc(m.join(", "))}`).join("; ")}</div>` : ""}
+    <div class="stats">
+      ${stat("E2 nodes", i.nodes, `${state.nodes.length - i.nodes} disconnected`)}
+      ${stat("UEs", i.ues, `${state.ues.length - i.ues} gone, still in the history`)}
+      ${stat("Node metrics", count("node"), "per E2 node")}
+      ${stat("UE metrics", count("ue"), "per UE")}
+      ${stat("Subscriptions", active, `${i.subscriptions.length - active} failed or pending`)}
+      ${stat("KPM reports", fmt(i.reports), "since " + clock(i.started_at))}
+    </div>
+    <div class="panel"><div class="panel-head"><h2>Subscriptions</h2></div>
+      <div class="table-wrap">${i.subscriptions.length ? `<table><thead><tr><th>E2 node</th><th>Service model</th><th>Scope</th><th>Metrics</th><th>State</th><th class="num">Reports</th></tr></thead>
+        <tbody>${i.subscriptions.map(subRow).join("")}</tbody></table>` : '<div class="empty">No subscriptions: no E2 node with E2SM-KPM is connected</div>'}</div></div>`;
+  }
+  function subRow(s) {
+    const scope = s.service_model === "RC" ? "UE discovery" : s.style === 1 ? "E2 node" : s.style === 4 ? "every UE" : s.ues.join(", ");
+    const cls = { active: "b-ok", failed: "b-err" }[s.state] || "b-warn";
+    return `<tr><td class="mono"><a href="#/nodes/${enc(s.node_id)}">${esc(s.node_id)}</a></td>
+      <td><span class="badge ${s.service_model === "RC" ? "b-rc" : "b-kpm"}">${esc(s.service_model)}</span> style ${esc(s.style)}</td>
+      <td>${esc(scope)}</td><td><div class="chips">${s.metrics.map((m) => `<span class="chip">${esc(m)}</span>`).join("")}</div></td>
+      <td><span class="badge ${cls}">${esc(s.state)}</span>${s.error ? `<div class="muted">${esc(s.error)}</div>` : ""}</td>
+      <td class="num">${fmt(s.reports)}</td></tr>`;
+  }
+
+  // ------------------------------------------------------------ E2 nodes
+  function renderNodes() {
+    return `<div class="page-head"><div><h1>E2 nodes</h1><div class="sub">Open a node to see the graphs of its KPMs</div></div>
+      <a class="btn" href="api/nodes.csv" download>Export all node KPMs (CSV)</a></div>
+    ${state.nodes.length ? `<div class="node-cards">${state.nodes.map(nodeCard).join("")}</div>`
+      : `<div class="panel"><div class="empty">No E2 node connected to the RIC</div></div>`}`;
+  }
+  function nodeCard(n) {
+    const metrics = Object.entries(n.metrics);
+    return `<a class="panel node-card" href="#/nodes/${enc(n.id)}">
+      <div class="title"><span class="name"><span class="dot ${n.connected ? "on" : "off"}"></span>${esc(n.id)}</span>${badge(n.connected, "connected", "disconnected")}</div>
+      <div class="row">${nodeLabel(n)} · ${n.ue_count} UEs · updated ${ago(n.last_ts)}</div>
+      <div class="kpis">${metrics.map(([k, v]) => `<span class="mono">${esc(k)}</span><span>${fmt(v)} <span class="muted">${esc(unitOf(k) || "")}</span></span>`).join("")
+        || '<span class="muted">No node level KPMs</span>'}</div></a>`;
+  }
+
+  // ------------------------------------------------------------ UEs
+  function filteredUes() {
+    const f = state.ueFilter.toLowerCase();
+    return state.ues.filter((u) => (state.ueGone || u.active) && (!state.ueNode || u.node_id === state.ueNode)
+      && u.id.toLowerCase().includes(f));
+  }
+  function uesTable(ues) {
+    if (!ues.length) return `<div class="empty">No UEs</div>`;
+    const names = [...new Set(ues.flatMap((u) => Object.keys(u.metrics)))];
+    const cells = ues.some((u) => u.cell);                         // only known with E2SM-RC reports
+    return `<table><thead><tr><th>UE</th><th>E2 node</th>${cells ? "<th>Serving cell</th>" : ""}
+      ${names.map((n) => `<th class="num">${esc(n)}${unitOf(n) ? ` (${esc(unitOf(n))})` : ""}</th>`).join("")}<th>Updated</th></tr></thead><tbody>
+      ${ues.map((u) => `<tr class="clickable" data-href="#/ues/${enc(u.id)}">
+        <td class="mono"><a href="#/ues/${enc(u.id)}">${esc(u.id)}</a></td><td class="mono"><a href="#/nodes/${enc(u.node_id)}">${esc(u.node_id)}</a></td>
+        ${cells ? `<td class="mono">${cellStr(u.cell)}</td>` : ""}${names.map((n) => `<td class="num">${fmt(u.metrics[n])}</td>`).join("")}
+        <td>${u.active ? ago(u.last_ts) : `<span class="badge b-muted">gone ${ago(u.last_ts)}</span>`}</td></tr>`).join("")}</tbody></table>`;
+  }
+  function renderUEs() {
+    return `<div class="page-head"><div><h1>UEs</h1><div class="sub">Open a UE to see the graphs of its KPMs</div></div>
+      <div class="filters"><input id="ue-filter" placeholder="filter UEs…" aria-label="Filter UEs" value="${esc(state.ueFilter)}">
+        <select id="ue-node" aria-label="E2 node"><option value="">all nodes</option>${state.nodes.map((n) =>
+          `<option ${n.id === state.ueNode ? "selected" : ""}>${esc(n.id)}</option>`).join("")}</select>
+        <label><input type="checkbox" id="ue-gone" ${state.ueGone ? "checked" : ""}> show UEs that are gone</label>
+        <a class="btn" id="ue-export" href="${uesCsv()}" download>Export UE KPMs (CSV)</a></div></div>
+      <div class="panel table-wrap" id="ue-rows">${uesTable(filteredUes())}</div>`;
+  }
+  const uesCsv = () => "api/ues.csv" + (state.ueNode ? "?node=" + enc(state.ueNode) : "");
+  function bindUEs() {
+    const text = document.getElementById("ue-filter");
+    if (!text) return;
+    const node = document.getElementById("ue-node"), gone = document.getElementById("ue-gone");
+    const apply = () => {
+      Object.assign(state, { ueFilter: text.value, ueNode: node.value, ueGone: gone.checked });
+      document.getElementById("ue-export").href = uesCsv();
+      document.getElementById("ue-rows").innerHTML = uesTable(filteredUes());
+    };
+    text.addEventListener("input", apply);
+    node.addEventListener("change", apply);
+    gone.addEventListener("change", apply);
+  }
+
+  // ------------------------------------------------------------ one E2 node or UE
+  class Detail {
+    constructor(kind, id) {
+      Object.assign(this, { kind, id, cursor: null, series: new Map(), charts: new Map(), error: null, loading: null });
+      state.frozenAt = null;
+      view.innerHTML = `<a class="back" href="#/${kind}">← ${kind === "nodes" ? "E2 nodes" : "UEs"}</a>
+        <div class="page-head"><div><h1 class="mono">${esc(id)}</h1><div class="sub" data-r="sub"></div></div>
+          <label class="muted">Go to <select data-r="jump"></select></label></div>
+        <div class="filters toolbar">
+          <div class="seg" role="group" aria-label="Time range" data-r="windows"></div>
+          <div class="seg" role="group" aria-label="View"><button type="button" data-mode="graphs">Graphs</button><button type="button" data-mode="table">Table</button></div>
+          <button type="button" data-r="pause"></button><span class="spacer"></span>
+          <a class="btn primary" data-r="export" download>Export all graphs (CSV)</a></div>
+        <div data-r="empty" class="panel" hidden><div class="empty"></div></div>
+        <div data-r="charts" class="charts"></div>
+        <div data-r="table" class="panel samples" hidden></div>
+        ${kind === "nodes" ? `<div class="panel gap"><div class="panel-head"><h2>UEs of this node</h2></div><div class="table-wrap" data-r="ues"></div></div>` : ""}`;
+      this.r = {};
+      view.querySelectorAll("[data-r]").forEach((el) => (this.r[el.dataset.r] = el));
+      const history = state.info ? state.info.history_s : 900;
+      const windows = [60, 300, 900, 3600].filter((w) => w < history).concat(history);
+      if (!windows.includes(state.window)) state.window = windows[windows.length - 1];
+      this.r.windows.innerHTML = windows.map((w) => `<button type="button" data-window="${w}">${duration(w)}</button>`).join("");
+      view.querySelector(".toolbar").addEventListener("click", (ev) => {
+        const b = ev.target.closest("button");
+        if (!b) return;
+        if (b.dataset.window) state.window = Number(b.dataset.window);
+        else if (b.dataset.mode) state.mode = b.dataset.mode;
+        else state.frozenAt = state.frozenAt ? null : serverNow();
+        this.update();
+      });
+      this.r.jump.addEventListener("change", () => (location.hash = `#/${kind}/${enc(this.r.jump.value)}`));
+    }
+
+    get source() { return state[this.kind].find((s) => s.id === this.id); }
+    csv(metric) {
+      return `api/${this.kind}/${enc(this.id)}/kpms.csv?window=${state.window}${metric ? "&metric=" + enc(metric) : ""}`;
+    }
+
+    // Fetch the samples added since the last call. Overlapping calls share one request, or the
+    // same samples would be added twice.
+    load() {
+      if (!this.loading) this.loading = this.fetch().finally(() => (this.loading = null));
+      return this.loading;
+    }
+    async fetch() {
+      let d;
+      try {
+        d = await api(`${this.kind}/${enc(this.id)}/kpms${this.cursor == null ? "" : "?cursor=" + this.cursor}`);
+      } catch (e) {
+        if (e.status !== 404) throw e;
+        this.error = e.message;                                    // gone, and its history expired
+        return;
+      }
+      this.error = null;
+      this.cursor = d.cursor;
+      const oldest = serverNow() - (state.info ? state.info.history_s : 900);
+      for (const [name, m] of Object.entries(d.metrics)) {
+        const s = this.series.get(name) || { name, unit: m.unit, samples: [] };
+        this.series.set(name, s);
+        s.samples = s.samples.concat(m.samples).filter(([ts]) => ts >= oldest || state.frozenAt);
+        s.samples.sort((a, b) => a[0] - b[0]);
+      }
+    }
+
+    // Time range of every graph of the page. It is shortened while there is less data than asked.
+    domain() {
+      const src = this.source;
+      const live = src && (this.kind === "nodes" ? src.connected : src.active);
+      const end = state.frozenAt || (live || !src || !src.last_ts ? serverNow() : src.last_ts);
+      let first = end;
+      for (const s of this.series.values()) if (s.samples.length) first = Math.min(first, s.samples[0][0]);
+      return [Math.max(end - state.window, Math.min(first, end - 30)), end];
+    }
+
+    update() {
+      const src = this.source, r = this.r;
+      if (src) {
+        r.sub.innerHTML = this.kind === "nodes"
+          ? `${badge(src.connected, "connected", "disconnected")} ${nodeLabel(src)} · ${esc(src.info.peer || "")} · updated ${ago(src.last_ts)}`
+          : `${badge(src.active, "active", "gone")} served by <a class="mono" href="#/nodes/${enc(src.node_id)}">${esc(src.node_id)}</a> ${src.cell ? "· cell " + cellStr(src.cell) : ""} · updated ${ago(src.last_ts)}`;
+      }
+      const ids = state[this.kind].filter((s) => this.kind === "nodes" || s.active || s.id === this.id).map((s) => s.id);
+      if (!ids.includes(this.id)) ids.unshift(this.id);
+      if (r.jump.dataset.ids !== ids.join("\n")) {
+        r.jump.dataset.ids = ids.join("\n");
+        r.jump.innerHTML = ids.map((i) => `<option ${i === this.id ? "selected" : ""}>${esc(i)}</option>`).join("");
+      }
+      view.querySelectorAll("[data-window]").forEach((b) => b.setAttribute("aria-pressed", Number(b.dataset.window) === state.window));
+      view.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.mode === state.mode));
+      r.pause.textContent = state.frozenAt ? "Resume" : "Pause";
+      r.export.href = this.csv();
+      const empty = !this.series.size;
+      r.empty.hidden = !empty;
+      r.empty.firstElementChild.textContent = this.error || "No KPMs received yet";
+      r.charts.hidden = empty || state.mode !== "graphs";
+      r.table.hidden = empty || state.mode !== "table";
+      if (r.ues) r.ues.innerHTML = uesTable(state.ues.filter((u) => u.active && u.node_id === this.id));
+      const domain = this.domain();
+      if (state.mode === "table") { this.updateTable(domain); return; }
+      for (const s of this.series.values()) {
+        if (!this.charts.has(s.name)) {
+          const c = new Chart(s);
+          this.charts.set(s.name, c);
+          r.charts.appendChild(c.el);
+        }
+        this.charts.get(s.name).update(domain, this.csv(s.name));
+      }
+    }
+
+    updateTable([t0, t1]) {
+      const rows = new Map();
+      const all = [...this.series.values()];
+      all.forEach((s, i) => s.samples.forEach(([ts, v]) => {
+        if (ts < t0 || ts > t1) return;
+        if (!rows.has(ts)) rows.set(ts, []);
+        rows.get(ts)[i] = v;
+      }));
+      const sorted = [...rows].sort((a, b) => b[0] - a[0]);
+      this.r.table.innerHTML = `<table><thead><tr><th>Time</th>${all.map((s) =>
+        `<th class="num">${esc(s.name)}${s.unit ? ` (${esc(s.unit)})` : ""}</th>`).join("")}</tr></thead><tbody>
+        ${sorted.slice(0, TABLE_ROWS).map(([ts, v]) => `<tr><td>${clock(ts)}</td>${all.map((_, i) => `<td class="num">${fmt(v[i])}</td>`).join("")}</tr>`).join("")}
+        </tbody></table>${sorted.length > TABLE_ROWS ? `<div class="empty">Latest ${TABLE_ROWS} of ${sorted.length} samples. The CSV export has them all.</div>` : ""}`;
+    }
+  }
+
+  // ------------------------------------------------------------ chart
+  const TIME_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 43200, 86400];
+
+  function niceTicks(min, max, n, integers) {
+    if (min === max) { const pad = Math.abs(min) * 0.1 || 1; max += pad; if (min !== 0) min -= pad; }
+    const raw = (max - min) / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    let step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw * 0.999);
+    if (integers) step = Math.max(1, Math.ceil(step));
+    const ticks = [];
+    for (let i = Math.floor(min / step + 1e-9); ; i++) {
+      ticks.push(+(i * step).toPrecision(12));
+      if (i * step >= max - step * 1e-9) return ticks;
+    }
+  }
+
+  // Keep the lowest and the highest sample of each pixel column.
+  function thin(samples, x) {
+    const out = [];
+    let col = null, lo, hi;
+    const flush = () => { if (lo) out.push(...(lo === hi ? [lo] : lo[0] < hi[0] ? [lo, hi] : [hi, lo])); };
+    for (const s of samples) {
+      const c = Math.floor(x(s[0]));
+      if (c !== col) { flush(); col = c; lo = hi = s; } else { if (s[1] < lo[1]) lo = s; if (s[1] > hi[1]) hi = s; }
+    }
+    flush();
+    return out;
+  }
+
+  class Chart {
+    constructor(series) {
+      this.s = series;
+      this.el = document.createElement("section");
+      this.el.className = "panel chart-card";
+      this.el.innerHTML = `<div class="panel-head"><div><h2>${esc(series.name)}</h2><div class="now"></div></div>
+          <a class="btn small" download aria-label="Export ${esc(series.name)} as CSV">Export CSV</a></div>
+        <div class="plot" tabindex="0" role="img"><svg></svg><div class="tip" hidden></div></div><div class="foot"></div>`;
+      const q = (sel) => this.el.querySelector(sel);
+      Object.assign(this, { now: q(".now"), link: q("a"), plot: q(".plot"), svg: q("svg"), tip: q(".tip"), foot: q(".foot"), hover: null });
+      this.plot.addEventListener("pointermove", (ev) => {
+        this.hover = this.nearest(this.t(ev.clientX - this.plot.getBoundingClientRect().left));
+        this.drawHover();
+      });
+      const leave = () => { this.hover = null; this.drawHover(); };
+      this.plot.addEventListener("pointerleave", leave);
+      this.plot.addEventListener("blur", leave);
+      this.plot.addEventListener("keydown", (ev) => {
+        const dir = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+        if (!dir || !this.vis.length) return;
+        ev.preventDefault();
+        const i = this.hover ? this.vis.findIndex((s) => s[0] === this.hover[0]) + dir : this.vis.length - 1;
+        this.hover = this.vis[Math.max(0, Math.min(this.vis.length - 1, i))];
+        this.drawHover();
+      });
+      new ResizeObserver(() => { if (this.domain) this.draw(); }).observe(this.plot);
+    }
+
+    update(domain, csv) {
+      this.domain = domain;
+      this.link.href = csv;
+      this.draw();
+    }
+
+    draw() {
+      const W = this.plot.clientWidth, H = this.plot.clientHeight;
+      if (!W) return;
+      const [t0, t1] = this.domain, unit = this.s.unit;
+      const inRange = this.s.samples.filter(([ts]) => ts >= t0 && ts <= t1);
+      const vis = this.vis = inRange.filter((s) => s[1] != null);
+      const last = inRange.length ? inRange[inRange.length - 1][1] : null;
+      this.now.innerHTML = `${fmt(last)} ${unit ? `<small>${esc(unit)}</small>` : ""}`;
+      const vals = vis.map((s) => s[1]);
+      let min = Infinity, max = -Infinity, sum = 0;
+      for (const v of vals) { if (v < min) min = v; if (v > max) max = v; sum += v; }
+      this.foot.innerHTML = vals.length ? `<span>min ${fmt(min)}</span><span>avg ${fmt(sum / vals.length)}</span><span>max ${fmt(max)}</span><span>${vals.length} samples</span>` : "&nbsp;";
+      this.plot.setAttribute("aria-label", `${this.s.name}: ${vals.length ? `latest ${fmt(last)}, min ${fmt(min)}, max ${fmt(max)}` : "no data"}. Use the arrow keys to read the samples.`);
+      if (!vals.length) {
+        this.svg.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">No data in this time range</text>`;
+        this.hover = null;
+        this.drawHover();
+        return;
+      }
+      // The axis starts at zero, unless the values are far from it (or negative, as RSRP).
+      const ticks = niceTicks(min >= 0 && min < max * 0.7 ? 0 : min, max, 4, vals.every(Number.isInteger));
+      const label = (v) => (Math.abs(ticks[ticks.length - 1]) >= 1e4 || Math.abs(ticks[0]) >= 1e4
+        ? v.toLocaleString("en", { notation: "compact", maximumFractionDigits: 2 }) : fmt(v, 6));
+      const L = 12 + 6.5 * Math.max(...ticks.map((v) => label(v).length)), R = 8, T = 8, B = 22;
+      const lo = ticks[0], hi = ticks[ticks.length - 1];
+      const x = this.x = (ts) => L + ((ts - t0) / (t1 - t0)) * (W - L - R);
+      this.y = (v) => H - B - ((v - lo) / (hi - lo)) * (H - T - B);
+      this.t = (px) => t0 + ((px - L) / (W - L - R)) * (t1 - t0);
+      let svg = ticks.map((v, i) => {
+        const y = Math.round(this.y(v)) + 0.5;
+        return `<line class="${i ? "gridline" : "axis"}" x1="${L}" x2="${W - R}" y1="${y}" y2="${y}"/><text x="${L - 6}" y="${y + 4}" text-anchor="end">${esc(label(v))}</text>`;
+      }).join("");
+      const step = TIME_STEPS.find((s) => (t1 - t0) / s <= (W - L - R) / 75) || 86400;
+      const tz = new Date(t1 * 1000).getTimezoneOffset() * 60;     // ticks at round local times
+      for (let t = Math.ceil((t0 - tz) / step) * step + tz; t <= t1; t += step) {
+        const px = x(t);
+        if (px < L + 14 || px > W - R - 20) continue;
+        svg += `<text x="${px.toFixed(1)}" y="${H - 6}" text-anchor="middle">${step < 60 ? clock(t) : clock(t).slice(0, 5)}</text>`;
+      }
+      // Break the line where samples are missing.
+      const maxGap = Math.max(3, 3.5 * (state.info ? state.info.period_ms / 1000 : 1));
+      const segs = [];
+      let seg = null, prev = null;
+      for (const s of inRange) {
+        if (s[1] == null) { seg = null; continue; }
+        if (!seg || s[0] - prev > maxGap) segs.push(seg = []);
+        seg.push(s);
+        prev = s[0];
+      }
+      for (const g of segs) {
+        const pts = (g.length > 2 * W ? thin(g, x) : g).map((s) => `${x(s[0]).toFixed(1)},${this.y(s[1]).toFixed(1)}`);
+        svg += pts.length > 1 ? `<polyline class="line" points="${pts.join(" ")}"/>`
+          : `<circle class="pt" r="4" cx="${pts[0].split(",")[0]}" cy="${pts[0].split(",")[1]}"/>`;
+      }
+      this.svg.innerHTML = svg + `<g class="h"></g>`;
+      if (this.hover && this.hover[0] < t0) this.hover = null;
+      this.drawHover();
+    }
+
+    nearest(t) {
+      const v = this.vis;
+      if (!v || !v.length) return null;
+      let a = 0, b = v.length - 1;
+      while (a < b) { const m = (a + b) >> 1; if (v[m][0] < t) a = m + 1; else b = m; }
+      return a > 0 && t - v[a - 1][0] < v[a][0] - t ? v[a - 1] : v[a];
+    }
+
+    drawHover() {
+      const g = this.svg.querySelector(".h"), h = this.hover;
+      this.tip.hidden = !h || !g;
+      if (g) g.innerHTML = "";
+      if (!h || !g) return;
+      const x = this.x(h[0]), y = this.y(h[1]), H = this.plot.clientHeight, W = this.plot.clientWidth;
+      g.innerHTML = `<line class="cross" x1="${x}" x2="${x}" y1="8" y2="${H - 22}"/><circle class="pt" r="5" cx="${x}" cy="${y}"/>`;
+      this.tip.innerHTML = `<b>${fmt(h[1], 4)}</b> ${esc(this.s.unit || "")}<div class="muted">${clock(h[0])}</div>`;
+      const w = this.tip.offsetWidth;
+      this.tip.style.left = `${x + 12 + w > W ? x - 12 - w : x + 12}px`;
+    }
+  }
+
+  // ------------------------------------------------------------ theme (auto / light / dark)
+  const THEME_KEY = "uric.theme";
+  function applyTheme(choice) {
+    if (choice === "auto") document.documentElement.removeAttribute("data-theme");
+    else document.documentElement.setAttribute("data-theme", choice);
+    document.querySelectorAll("[data-theme-choice]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeChoice === choice)));
+  }
+  applyTheme(document.documentElement.getAttribute("data-theme") || "auto");
+  document.querySelectorAll("[data-theme-choice]").forEach((b) => b.addEventListener("click", () => {
+    const choice = b.dataset.themeChoice;
+    try {
+      if (choice === "auto") localStorage.removeItem(THEME_KEY); else localStorage.setItem(THEME_KEY, choice);
+    } catch (e) { /* not persisted, still applied for this page */ }
+    applyTheme(choice);
+  }));
+
+  // ------------------------------------------------------------ boot
+  (async function loop() {
+    await refresh();
+    setTimeout(loop, Math.min(5000, Math.max(1000, state.info ? state.info.period_ms : 1000)));
+  })();
+})();
+</script>
+</body>
+</html>
