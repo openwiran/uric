@@ -20,7 +20,7 @@ def srsran_o_rrm_policy_ratio(mcc, mnc, nr_cgi, sst, mn, mx, ded):
         "listOfConfigurationStructures": [{
             "ranConfigurationStructureName": "O-RRMPolicyRatio",
             "oldValuesOfAttributes": {"ranConfigurationStructure": {
-                "resourceType": "PRB", "rRMPolicyMemberList": member(), "rRMPolicyMaxRatio": mx,
+                "resourceType": "PRB_DL", "rRMPolicyMemberList": member(), "rRMPolicyMaxRatio": mx,
                 "rRMPolicyMinRatio": mn, "rRMPolicyDedicatedRatio": ded}},
             "newValuesOfAttributes": {"ranConfigurationStructure": {
                 "resourceType": "PRB_DL", "rRMPolicyMemberList": member(), "rRMPolicyMaxRatio": mx,
